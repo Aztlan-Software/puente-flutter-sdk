@@ -9,10 +9,13 @@ import 'resource_base.dart';
 ///
 /// ## Auth model
 ///
-/// * [createApplicant] is the ONLY merchant-credential call here — in
-///   production it belongs behind your server (the app should never hold
-///   an `sk_` key; testnet demos use the dart-define key as a documented
-///   compromise). It returns the applicant bearer token exactly once.
+/// * [createApplicant] is the ONLY merchant-credential call here — it
+///   belongs behind your server. An app never holds an `sk_` key: it
+///   authenticates with the signed-in user's own ID token through
+///   `PuenteConfig.tokenProvider`, and the backend refuses a request that
+///   names a different user than the token's. (`PuenteConfig` refuses
+///   live and production `sk_` keys outside explicit server-side code.)
+///   It returns the applicant bearer token exactly once.
 /// * Every other method authenticates as the APPLICANT: build the client
 ///   with `PuenteConfig(tokenProvider: () async => applicantToken, …)` so
 ///   the `pat_…` token rides the standard Authorization header.

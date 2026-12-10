@@ -1,6 +1,9 @@
 import 'package:meta/meta.dart';
+import 'package:uuid/data.dart';
+import 'package:uuid/rng.dart';
 import 'package:uuid/uuid.dart';
 
+import '../client/puente_config.dart';
 import '../exceptions/api_exception.dart';
 import '../exceptions/auth_exception.dart';
 import '../exceptions/decode_exception.dart';
@@ -9,6 +12,8 @@ import '../exceptions/puente_exception.dart';
 import '../exceptions/rate_limit_exception.dart';
 import '../exceptions/stale_quote_exception.dart';
 import '../exceptions/validation_exception.dart';
+import '../transport/http_transport.dart';
+import '../transport/mock_transport.dart';
 import '../transport/puente_request.dart';
 import '../transport/puente_response.dart';
 import '../transport/puente_transport.dart';
@@ -28,12 +33,46 @@ import '../transport/puente_transport.dart';
 ///   `FormatException`.
 abstract class ResourceBase {
   /// Build a resource against a [PuenteTransport].
-  ResourceBase(this.transport, {Uuid? uuid}) : _uuid = uuid ?? const Uuid();
+  ///
+  /// Without [uuid], keys come from `Random.secure()` through an RNG bound
+  /// to this instance, so a package that swaps the uuid package's global
+  /// generator for a seeded one cannot make the keys predictable.
+  ResourceBase(this.transport, {Uuid? uuid})
+      : _uuid = uuid ?? const Uuid(goptions: GlobalOptions(CryptoRNG()));
 
   /// Underlying transport. Tests may pass a [MockTransport].
   final PuenteTransport transport;
 
   final Uuid _uuid;
+
+  /// Refuse a mock-event call unless the target is a test environment.
+  ///
+  /// Mock events approve a KYC session or credit a deposit on a
+  /// `VENDOR_MODE=mock` backend. They have no place in a production client,
+  /// and leaving them callable there invites a debug button that ships.
+  /// The environment comes from [environment] when the caller named one,
+  /// otherwise from the transport ([MockTransport] is the mock environment,
+  /// [HttpTransport] carries its config). Any other transport cannot prove
+  /// it is a test one, so the call is refused (fail closed).
+  ///
+  /// Allowed: [PuenteEnvironment.mock] and [PuenteEnvironment.testnet].
+  @protected
+  void assertMockEventsAllowed(PuenteEnvironment? environment) {
+    final t = transport;
+    final env = environment ??
+        (t is MockTransport
+            ? PuenteEnvironment.mock
+            : t is HttpTransport
+                ? t.config.environment
+                : null);
+    if (env == PuenteEnvironment.mock || env == PuenteEnvironment.testnet) {
+      return;
+    }
+    throw StateError(
+      'sendMockEvent is for test environments only (mock or testnet); '
+      'this client targets ${env?.name ?? 'an unknown environment'}',
+    );
+  }
 
   /// Generate a fresh UUIDv4 — the SDK's default idempotency key for
   /// money-moving requests that don't supply one.
@@ -165,15 +204,28 @@ abstract class ResourceBase {
 
   Exception _exceptionFor(PuenteResponse response, String? idempotencyKey) {
     final body = response.jsonObject;
-    final message = (body['message'] as String?) ??
-        (body['error'] as String?) ??
+    // Error bodies come in more than one shape, and a proxy or a future
+    // backend may send yet another: `{"error": "code: detail"}`,
+    // `{"error": "<sentence>", "code": "<code>"}`, or a nested
+    // `{"error": {"code": ..., "message": ...}}`. A cast such as
+    // `body['message'] as String?` threw a raw TypeError on the nested
+    // shape, which escaped the documented `on PuenteException` contract and
+    // hid the server's refusal. Read every field defensively instead.
+    final error = body['error'];
+    final nested = error is Map ? error : const <Object?, Object?>{};
+    final message = _stringOrNull(body['message']) ??
+        _stringOrNull(error) ??
+        _stringOrNull(nested['message']) ??
         'HTTP ${response.statusCode}';
     // Backend `error` strings for money-critical rejections are stable
     // token-prefixed identifiers (`quote_expired`, `quote_already_used`,
     // `beneficiary_not_registered: …`, `insufficient_funds`, …). Strip
     // the trailing ": <detail>" so `ApiException.code` is the stable
-    // machine-readable identifier callers can branch on.
-    final rawCode = body['error'] as String?;
+    // machine-readable identifier callers can branch on. An explicit
+    // top-level or nested `code` wins when the server sends one.
+    final explicitCode =
+        _stringOrNull(body['code']) ?? _stringOrNull(nested['code']);
+    final rawCode = explicitCode ?? _stringOrNull(error);
     final code = rawCode == null
         ? null
         : (rawCode.contains(':')
@@ -244,6 +296,9 @@ abstract class ResourceBase {
         );
     }
   }
+
+  static String? _stringOrNull(Object? value) =>
+      value is String && value.isNotEmpty ? value : null;
 
   Duration? _parseRetryAfter(String? header) {
     if (header == null) return null;

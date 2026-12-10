@@ -327,6 +327,13 @@ class DepositSession extends Equatable {
   static DateTime? _optDate(Object? raw) =>
       raw is String ? DateTime.parse(raw).toUtc() : null;
 
+  // Personal data (names, phones, emails, CLABEs, addresses, wallet
+  // addresses, free text) never goes into toString: debug output ends up in
+  // crash reports and logs. Equatable's stringify would print every prop.
+  @override
+  String toString() =>
+      'DepositSession($id, ${status.name}, $sourceAmountMinor minor, <redacted>)';
+
   @override
   List<Object?> get props => [
         id,

@@ -5,32 +5,49 @@ on:
     branches: [main]
   pull_request:
 
+# Least privilege for every job; nothing here writes to the repository.
 permissions:
   contents: read
+
+env:
+  # Pinned, not `stable`: a new SDK can change analyzer or formatter output
+  # and turn a green branch red without a code change. Bump on purpose.
+  DART_SDK_VERSION: "3.11.5"
 
 jobs:
   no-secrets-audit:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
 
       - name: No-secrets client audit (SRS FR-9)
         run: bash tool/no_secrets_audit.sh
+
+      # Proves every check in the audit still fires; a scanner that never
+      # fires looks exactly like a clean repository.
+      - name: Audit self-test
+        run: bash tool/no_secrets_audit_selftest.sh
 
   build:
     needs: no-secrets-audit
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
 
       - uses: dart-lang/setup-dart@65eb853c7ba17dde3be364c3d2858773e7144260 # v1.7.2
         with:
-          sdk: stable
+          sdk: ${{ env.DART_SDK_VERSION }}
 
-      - name: Install dependencies
+      - name: Install dependencies (exactly the locked versions)
+        # --enforce-lockfile: fail instead of silently resolving a different
+        # version than the one reviewed in pubspec.lock.
         # --no-example: example/ is a Flutter app and can't resolve on a
         # pure-Dart CI runner; the SDK itself is pure Dart.
-        run: dart pub get --no-example
+        run: dart pub get --enforce-lockfile --no-example
 
       - name: Verify formatting
         run: dart format --output=none --set-exit-if-changed lib test

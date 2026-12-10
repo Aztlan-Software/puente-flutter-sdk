@@ -5,6 +5,7 @@ import 'package:clock/clock.dart';
 import 'package:http/http.dart' as http;
 
 import '../client/puente_config.dart';
+import '../exceptions/api_exception.dart';
 import '../exceptions/invalid_argument_exception.dart';
 import '../exceptions/transport_exception.dart';
 import '../observability/puente_observer.dart';
@@ -19,7 +20,8 @@ import 'puente_transport.dart';
 ///   [PuenteConfig.tokenProvider] on **every attempt** when configured
 ///   (mobile-safe short-lived session tokens), otherwise the static
 ///   [PuenteConfig.apiKey] (server-side `sk_` keys only; omitted when
-///   empty in mock mode).
+///   empty in mock mode). In an app, the token is the signed-in user's
+///   own ID token; the backend refuses a request that names another user.
 /// * `Content-Type` + `Accept` (`application/json`).
 /// * `User-Agent` + `X-SDK-Version` (from [PuenteConfig.userAgent]).
 /// * `X-Puente-Merchant-Id` when [PuenteConfig.merchantId] is set.
@@ -31,6 +33,8 @@ import 'puente_transport.dart';
 /// * `Retry-After` header — server-recommended wait wins when present.
 /// * Distinct [TransportException] (no response) vs [PuenteResponse]
 ///   with a non-2xx status (server answered).
+/// * Redirects are never followed (see [_sendOnce]): a 3xx is returned
+///   as-is so credentials never travel to a host the caller did not name.
 ///
 /// Does NOT translate non-2xx into typed exceptions. That's the resource
 /// layer's job; transport just delivers bytes.
@@ -70,10 +74,12 @@ class HttpTransport implements PuenteTransport {
       } catch (e) {
         // A tokenProvider failure must not escape as a raw exception:
         // the SDK's contract is that transport-time failures surface as
-        // TransportException so callers only need one catch site.
+        // TransportException so callers only need one catch site. Only the
+        // error's type is kept: a provider's message can quote the token it
+        // failed to refresh, and this exception ends up in logs.
         throw TransportException(
-          'tokenProvider failed: $e',
-          cause: e,
+          'tokenProvider failed (${e.runtimeType})',
+          cause: _TokenProviderFailure(e.runtimeType),
           idempotencyKey: request.idempotencyKey,
         );
       }
@@ -165,29 +171,38 @@ class HttpTransport implements PuenteTransport {
     }
   }
 
+  /// Send one attempt, never following a redirect.
+  ///
+  /// `package:http` follows redirects by default, and `dart:io` copies the
+  /// request headers, `Authorization` included, onto the redirected
+  /// request. A 3xx from anything between the app and the backend (a
+  /// misconfigured proxy, a captive portal, a hijacked DNS name) could then
+  /// walk the user's token or a merchant key to another host. The Puente
+  /// API never answers with a redirect, so a 3xx comes back as-is: the
+  /// resource layer turns it into an [ApiException], and it is not retried.
+  ///
+  /// On the web, the browser follows redirects itself and the flag below is
+  /// ignored; browsers drop `Authorization` on a cross-origin redirect.
   Future<http.Response> _sendOnce(
     PuenteRequest request,
     Uri url,
     Map<String, String> headers,
   ) async {
     final method = request.method.toUpperCase();
-    Future<http.Response> future;
+    final http.Request req;
     switch (method) {
       case 'GET':
-        future = _client.get(url, headers: headers);
       case 'DELETE':
-        future = _client.delete(url, headers: headers);
       case 'HEAD':
-        future = _client.head(url, headers: headers);
+        req = http.Request(method, url);
+        req.headers.addAll(headers);
       case 'POST':
-        future =
-            _client.post(url, headers: headers, body: request.encodedBody());
       case 'PUT':
-        future =
-            _client.put(url, headers: headers, body: request.encodedBody());
       case 'PATCH':
-        future =
-            _client.patch(url, headers: headers, body: request.encodedBody());
+        req = http.Request(method, url);
+        req.headers.addAll(headers);
+        // Same body handling as `http.Client.post(body: String)`.
+        req.body = request.encodedBody();
       default:
         throw InvalidArgumentException(
           'unsupported HTTP method',
@@ -195,7 +210,13 @@ class HttpTransport implements PuenteTransport {
           value: method,
         );
     }
-    return future.timeout(config.timeout);
+    req
+      ..followRedirects = false
+      ..maxRedirects = 0;
+    return _client
+        .send(req)
+        .then(http.Response.fromStream)
+        .timeout(config.timeout);
   }
 
   Uri _buildUri(PuenteRequest request) {
@@ -327,4 +348,15 @@ class _UnknownTransportError implements Exception {
 
   @override
   String toString() => 'unknown transport error';
+}
+
+/// Cause of a [TransportException] raised when the tokenProvider threw.
+/// Names the error type only; the original message may hold a token.
+class _TokenProviderFailure implements Exception {
+  const _TokenProviderFailure(this.errorType);
+
+  final Type errorType;
+
+  @override
+  String toString() => 'tokenProvider threw $errorType';
 }

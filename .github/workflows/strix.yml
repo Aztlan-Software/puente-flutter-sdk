@@ -1,0 +1,66 @@
+name: Strix (optional AI pen test)
+
+# Manual only. Never on pull requests: the job needs an LLM API key, and a
+# fork's pull request must never reach a secret.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  strix:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      STRIX_VERSION: "1.8.0"
+      # From the v1.8.0 release asset digest for strix-1.8.0-linux-x86_64.tar.gz.
+      STRIX_SHA256: "9312cd1792da2bb897f240df5e6c4ab88ebc1e7e63112950e2236f56f0cd6e78"
+      # Only whether the secrets exist, never their values.
+      HAS_STRIX_SECRETS: ${{ secrets.STRIX_LLM != '' && secrets.LLM_API_KEY != '' }}
+    steps:
+      - name: Skip when the Strix secrets are not configured
+        if: env.HAS_STRIX_SECRETS != 'true'
+        run: |
+          echo "::notice title=Strix skipped::Set the repository secrets STRIX_LLM and LLM_API_KEY to run the Strix scan."
+
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        if: env.HAS_STRIX_SECRETS == 'true'
+        with:
+          persist-credentials: false
+
+      - name: Download Strix and verify its checksum
+        if: env.HAS_STRIX_SECRETS == 'true'
+        run: |
+          set -euo pipefail
+          tarball="strix-${STRIX_VERSION}-linux-x86_64.tar.gz"
+          curl -fsSL -o "$RUNNER_TEMP/$tarball" \
+            "https://github.com/usestrix/strix/releases/download/v${STRIX_VERSION}/${tarball}"
+          echo "${STRIX_SHA256}  $RUNNER_TEMP/$tarball" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/strix"
+          tar -xzf "$RUNNER_TEMP/$tarball" -C "$RUNNER_TEMP/strix"
+          exe="$(find "$RUNNER_TEMP/strix" -type f -name strix | head -n 1)"
+          if [ -z "$exe" ]; then
+            echo "::error::no strix executable in $tarball"
+            exit 1
+          fi
+          chmod +x "$exe"
+          echo "$(dirname "$exe")" >> "$GITHUB_PATH"
+
+      - name: Run Strix (quick scan of the repository)
+        if: env.HAS_STRIX_SECRETS == 'true'
+        env:
+          STRIX_LLM: ${{ secrets.STRIX_LLM }}
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+        # Exits non-zero when Strix reports a vulnerability, which fails the
+        # job on purpose.
+        run: strix -n -t ./ --scan-mode quick
+
+      - name: Upload the Strix report
+        if: always() && env.HAS_STRIX_SECRETS == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: strix-runs
+          path: strix_runs/**
+          if-no-files-found: warn
+          retention-days: 14

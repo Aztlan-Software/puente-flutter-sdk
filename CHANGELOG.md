@@ -1,5 +1,50 @@
 # Changelog
 
+## Unreleased - security fixes from the 2026-12 pen test
+
+Behaviour changes an app or server using the SDK can notice:
+
+- `PuenteConfig` refuses a live key (`sk_live_…`) in any environment, and
+  any `sk_` key for `production`, unless `allowSecretKeyInThisProcess: true`
+  is passed (server-side code only). A compiled Flutter or web release build
+  refuses them even with the flag. Apps authenticate with `tokenProvider`
+  and the user's ID token. `sk_testnet_…` on testnet is unchanged.
+- `baseUrlOverride` must be `https://` (or `http://` to loopback) with no
+  userinfo, query or fragment; any other scheme is refused.
+- `HttpTransport` never follows a redirect; a 3xx becomes an
+  `ApiException` and is not retried.
+- `WebhookVerifier` accepts only `t=…,v1=…` unless
+  `allowLegacyRawHex: true`; an out-of-range or signed timestamp is a
+  `WebhookException`, never a `RangeError`.
+- Error bodies of any shape surface as typed exceptions; a top-level or
+  nested `code` field now fills `ApiException.code`.
+- `Money` `+`, `-`, unary `-`, `Money.major` and `Money.fromDecimal` throw
+  `RangeError` on overflow (and past 2^53 on the web).
+- `PuenteClient.withTransport` refuses a `MockTransport` behind a
+  production config, and in any release build.
+- `kyc.sendMockEvent` and `deposits.sendMockEvent` throw `StateError`
+  unless the client targets `mock` or `testnet`.
+- `MockTransport` answers `409 idempotency_key_reused` for a reused key with
+  a different request, and `403 user_mismatch` when a request names a user
+  other than the caller (`X-Puente-User-Id` or `actingUserId`). New opt-in
+  `strictOwnership` also refuses an unidentified caller (`400
+  user_required`).
+- `toString()` of models holding personal data, of `PuenteConfig` and of
+  `WebhookVerifier` no longer prints names, contacts, CLABEs, addresses,
+  free text, keys or secrets.
+- `packageVersion` (sent as `X-SDK-Version` and in `User-Agent`) is now
+  `0.9.0`, matching `pubspec.yaml`.
+- A `TransportException` from a throwing `tokenProvider` names only the
+  error type; the provider's message (which can quote a token) is dropped.
+- `InvalidArgumentException.toString()` no longer prints the rejected
+  value; read `.value` when debugging.
+- `Currency.fromCode` refuses non-ASCII input (`'uſd'` used to parse as
+  USD through Unicode upper-casing).
+- `WebhookVerifier` treats a whitespace-only secret like an empty one
+  (`misconfigured`).
+- Default idempotency keys always come from `Random.secure()`, even if
+  another package swaps the uuid package's global generator.
+
 ## 0.9.0 - 2026-10-12
 
 **Fee-inclusive quotes.** `quotes.create(feeInclusive: true)` treats the

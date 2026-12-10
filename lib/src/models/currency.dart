@@ -51,6 +51,14 @@ enum Currency {
   /// Throws [ArgumentError] if the code is not recognized. Callers that
   /// need a soft-fail path should catch and map to their own fallback.
   static Currency fromCode(String code) {
+    // ASCII only: Unicode upper-casing maps look-alikes onto real codes
+    // ('uſd' -> 'USD', with U+017F LATIN SMALL LETTER LONG S), so a string
+    // that a plain comparison says is not "USD" would still parse as USD.
+    for (final unit in code.codeUnits) {
+      if (unit > 0x7f) {
+        throw ArgumentError.value(code, 'code', 'unknown currency');
+      }
+    }
     final upper = code.toUpperCase();
     for (final c in Currency.values) {
       if (c.code == upper) return c;

@@ -1,3 +1,5 @@
+import 'package:meta/meta.dart';
+
 /// Which Puente Railway deployment the SDK should talk to.
 ///
 /// * [mock] — no network. All requests are served by an in-memory
@@ -38,12 +40,22 @@ typedef PuenteTokenProvider = Future<String> Function();
 ///
 /// Exactly one credential source is expected:
 ///
+/// * **Mobile / Flutter / web** — pass [tokenProvider] and return the
+///   signed-in user's own ID token from it (for example
+///   `FirebaseAuth.instance.currentUser!.getIdToken()`). The SDK asks for a
+///   fresh token on every request attempt. The backend verifies the token
+///   and refuses any request that names a different user than the one the
+///   token belongs to (a sender, a payer, a `user_id`), so a client never
+///   needs a merchant key and cannot act for someone else.
 /// * **Server / CLI** — pass [apiKey]. `sk_` merchant keys are
-///   **SERVER-SIDE ONLY** and must never be embedded in mobile builds
-///   (anyone can extract strings from an app bundle).
-/// * **Mobile / Flutter** — pass [tokenProvider]. The SDK asks it for a
-///   fresh short-lived user-session token (minted by your backend) on
-///   every request.
+///   **SERVER-SIDE ONLY**: anyone can extract a string from an app bundle,
+///   and a merchant key can act for every user of the merchant.
+///
+/// Guard rails on [apiKey]: a live key (`sk_live_…`) in any environment,
+/// and any `sk_` key in [PuenteEnvironment.production], is refused unless
+/// the caller passes `allowSecretKeyInThisProcess: true`. A compiled
+/// Flutter or web release build ignores that opt-in and refuses the key
+/// anyway. The key itself never appears in an error message.
 ///
 /// If both are supplied, [tokenProvider] wins — this eases migration from
 /// key-based to token-based auth. Supplying neither (outside
@@ -54,9 +66,22 @@ class PuenteConfig {
   /// [tokenProvider] is configured.
   ///
   /// **`sk_` merchant keys are SERVER-SIDE ONLY** — never embed one in a
-  /// mobile build; use [tokenProvider] there instead. May be empty in
-  /// [PuenteEnvironment.mock].
+  /// mobile or web build; use [tokenProvider] with the user's ID token
+  /// there instead. May be empty in [PuenteEnvironment.mock].
+  ///
+  /// See the class doc for the keys that are refused without
+  /// [allowSecretKeyInThisProcess].
   final String apiKey;
+
+  /// Server-side code only. Set `true` to accept a live merchant key
+  /// (`sk_live_…`), or any `sk_` key against [PuenteEnvironment.production],
+  /// in this process.
+  ///
+  /// Never set this in a Flutter or web app: a key in an app bundle is a
+  /// key anyone can extract. A compiled Flutter or web release build
+  /// ignores this flag and refuses the key, so setting it there only moves
+  /// the failure from review time to launch time.
+  final bool allowSecretKeyInThisProcess;
 
   /// Per-request bearer-token source for mobile-safe auth.
   ///
@@ -106,6 +131,7 @@ class PuenteConfig {
   /// exactly one auth source ([tokenProvider] wins when both are set).
   PuenteConfig({
     this.apiKey = '',
+    this.allowSecretKeyInThisProcess = false,
     this.tokenProvider,
     required this.environment,
     this.merchantId,
@@ -125,10 +151,63 @@ class PuenteConfig {
         'short-lived session tokens).',
       );
     }
+    _assertKeyBelongsInThisProcess();
     _assertTransportIsEncrypted();
   }
 
-  /// Refuse a cleartext base URL for anything that is not a local backend.
+  /// True when this code runs inside a compiled Flutter or web release
+  /// build: an app bundle on a user's device, where a merchant key can be
+  /// extracted by anyone. `dart.library.ui` is defined by Flutter,
+  /// `dart.library.js_interop` by the web compilers, and `dart.vm.product`
+  /// by every release build (Flutter defines it for web release too).
+  static const bool _compiledClientRelease =
+      (bool.fromEnvironment('dart.library.ui') ||
+              bool.fromEnvironment('dart.library.js_interop')) &&
+          bool.fromEnvironment('dart.vm.product');
+
+  /// Test hook: treat this process as a compiled client release build.
+  ///
+  /// It can only make the key check stricter, never weaker, so leaving it
+  /// reachable outside tests opens nothing.
+  @visibleForTesting
+  static bool debugAssumeCompiledClientRelease = false;
+
+  /// Refuse a merchant secret key where it does not belong.
+  ///
+  /// A mobile or web client authenticates with the user's own ID token
+  /// through [tokenProvider]; a merchant key in an app bundle lets anyone
+  /// who unpacks the app act for every user of the merchant. Live keys and
+  /// production keys therefore need an explicit server-side opt-in, and a
+  /// compiled client release build refuses them even with the opt-in.
+  ///
+  /// The error names only the key's prefix class, never the key.
+  void _assertKeyBelongsInThisProcess() {
+    final isLiveKey = apiKey.startsWith('sk_live_');
+    final isProductionSecret =
+        environment == PuenteEnvironment.production && apiKey.startsWith('sk_');
+    if (!isLiveKey && !isProductionSecret) return;
+
+    final what = isLiveKey
+        ? 'a live merchant secret key (sk_live_...)'
+        : 'a merchant secret key (sk_...) for the production environment';
+    if (_compiledClientRelease || debugAssumeCompiledClientRelease) {
+      throw ArgumentError(
+        'PuenteConfig: refusing $what in a compiled Flutter or web release '
+        'build. Merchant keys are server-side only; authenticate the app '
+        'with tokenProvider and the signed-in user\'s ID token. '
+        'allowSecretKeyInThisProcess is ignored in client builds.',
+      );
+    }
+    if (!allowSecretKeyInThisProcess) {
+      throw ArgumentError(
+        'PuenteConfig: refusing $what. Merchant keys are server-side only. '
+        'In an app, use tokenProvider with the signed-in user\'s ID token. '
+        'In server-side code, pass allowSecretKeyInThisProcess: true.',
+      );
+    }
+  }
+
+  /// Refuse a base URL that could leak credentials or be misread.
   ///
   /// [baseUrlOverride] exists so a developer can point at a local
   /// `puente-api` over `http://127.0.0.1:8080/v1`. Nothing previously
@@ -138,20 +217,58 @@ class PuenteConfig {
   /// `onboarding.updateProfile` all travel in the clear and are trivially
   /// modifiable in transit.
   ///
-  /// Loopback stays allowed — it does not leave the machine — as do the
-  /// `mock` environment and any non-HTTP scheme (the mock sentinel).
+  /// The rules, for every non-mock environment:
+  /// * the scheme is `https`, or `http` for a loopback host only (it does
+  ///   not leave the machine); any other scheme is refused;
+  /// * there is a host;
+  /// * there is no userinfo (`https://user:pass@host`): a password in a
+  ///   URL ends up in logs, and `user@` can disguise the real host;
+  /// * there is no query and no fragment: the SDK builds the query per
+  ///   request, and a fixed one would ride along on every call.
+  ///
+  /// The error message never echoes the userinfo.
   void _assertTransportIsEncrypted() {
     if (environment == PuenteEnvironment.mock) return;
     final url = baseUrl;
-    if (url.scheme != 'http') return;
-    if (_isLoopback(url.host)) return;
+    String? problem;
+    final scheme = url.scheme.toLowerCase();
+    if (scheme != 'https' && scheme != 'http') {
+      problem = 'only https:// is accepted (http:// for a loopback host)';
+    } else if (url.host.isEmpty) {
+      problem = 'the URL has no host';
+    } else if (url.userInfo.isNotEmpty) {
+      problem = 'the URL carries userinfo (user:password@); put credentials '
+          'in apiKey or tokenProvider, never in the URL';
+    } else if (url.hasQuery) {
+      problem = 'the URL carries a query string';
+    } else if (url.hasFragment) {
+      problem = 'the URL carries a fragment';
+    } else if (scheme == 'http' && !_isLoopback(url.host)) {
+      problem = 'refusing a cleartext http:// base URL for a non-loopback '
+          'host — credentials and PII would be sent unencrypted. Use '
+          'https://, or point at localhost for local development';
+    }
+    if (problem == null) return;
     throw ArgumentError.value(
-      url.toString(),
+      _redactedForError(url),
       'baseUrlOverride',
-      'refusing a cleartext http:// base URL for a non-loopback host — '
-          'credentials and PII would be sent unencrypted. Use https://, or '
-          'point at localhost for local development.',
+      problem,
     );
+  }
+
+  /// The URL with any userinfo, query and fragment removed, safe to put in
+  /// an error message.
+  static String _redactedForError(Uri url) {
+    try {
+      return Uri(
+        scheme: url.scheme,
+        host: url.host.isEmpty ? null : url.host,
+        port: url.hasPort ? url.port : null,
+        path: url.path,
+      ).toString();
+    } catch (_) {
+      return '<unprintable URL>';
+    }
   }
 
   static bool _isLoopback(String host) {
@@ -181,15 +298,17 @@ class PuenteConfig {
 
   /// Convenience for the Puente devnet (testnet).
   ///
-  /// Pass [apiKey] server-side or [tokenProvider] in mobile builds.
+  /// Pass [tokenProvider] (the user's ID token) in apps, [apiKey] on servers.
   factory PuenteConfig.testnet({
     String apiKey = '',
+    bool allowSecretKeyInThisProcess = false,
     PuenteTokenProvider? tokenProvider,
     String? merchantId,
     Uri? baseUrlOverride,
   }) =>
       PuenteConfig(
         apiKey: apiKey,
+        allowSecretKeyInThisProcess: allowSecretKeyInThisProcess,
         tokenProvider: tokenProvider,
         merchantId: merchantId,
         environment: PuenteEnvironment.testnet,
@@ -198,14 +317,16 @@ class PuenteConfig {
 
   /// Convenience for the sandbox environment.
   ///
-  /// Pass [apiKey] server-side or [tokenProvider] in mobile builds.
+  /// Pass [tokenProvider] (the user's ID token) in apps, [apiKey] on servers.
   factory PuenteConfig.sandbox({
     String apiKey = '',
+    bool allowSecretKeyInThisProcess = false,
     PuenteTokenProvider? tokenProvider,
     String? merchantId,
   }) =>
       PuenteConfig(
         apiKey: apiKey,
+        allowSecretKeyInThisProcess: allowSecretKeyInThisProcess,
         tokenProvider: tokenProvider,
         merchantId: merchantId,
         environment: PuenteEnvironment.sandbox,
@@ -213,18 +334,29 @@ class PuenteConfig {
 
   /// Convenience for the production environment.
   ///
-  /// Pass [apiKey] server-side or [tokenProvider] in mobile builds.
+  /// Pass [tokenProvider] (the user's ID token) in apps, [apiKey] on servers.
   factory PuenteConfig.production({
     String apiKey = '',
+    bool allowSecretKeyInThisProcess = false,
     PuenteTokenProvider? tokenProvider,
     String? merchantId,
   }) =>
       PuenteConfig(
         apiKey: apiKey,
+        allowSecretKeyInThisProcess: allowSecretKeyInThisProcess,
         tokenProvider: tokenProvider,
         merchantId: merchantId,
         environment: PuenteEnvironment.production,
       );
+
+  /// Never prints [apiKey] or anything from [tokenProvider]: a config is
+  /// routinely logged, and a log is a lower-trust place than the key.
+  @override
+  String toString() => 'PuenteConfig(environment: ${environment.name}, '
+      'baseUrl: ${_redactedForError(baseUrl)}, '
+      'apiKey: ${apiKey.isEmpty ? '<none>' : '<redacted>'}, '
+      'tokenProvider: ${tokenProvider == null ? '<none>' : '<set>'}, '
+      'merchantId: $merchantId)';
 
   /// Effective base URL the HTTP transport should hit.
   ///
@@ -248,5 +380,6 @@ class PuenteConfig {
 }
 
 /// Current SDK package version, mirrored from pubspec.yaml. Bump on
-/// release; CI checks the two are in sync.
-const String packageVersion = '0.6.0';
+/// release; `test/client/package_version_test.dart` fails when the two
+/// differ.
+const String packageVersion = '0.9.0';

@@ -100,6 +100,12 @@ class WebhookEvent extends Equatable {
         'created_at': createdAt.toUtc().toIso8601String(),
       };
 
+  // Personal data (names, phones, emails, CLABEs, addresses, wallet
+  // addresses, free text) never goes into toString: debug output ends up in
+  // crash reports and logs. Equatable's stringify would print every prop.
+  @override
+  String toString() => 'WebhookEvent($id, ${type.wire}, data: <redacted>)';
+
   @override
   List<Object?> get props => [id, type, data, createdAt];
 }

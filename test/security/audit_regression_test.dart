@@ -48,6 +48,8 @@ class _SpyClient extends http.BaseClient {
 PuenteClient _client(_SpyClient spy, {int maxRetries = 0}) => PuenteClient(
       config: PuenteConfig(
         apiKey: 'sk_test_x',
+        // Server-side style client: a production sk_ key needs the opt-in.
+        allowSecretKeyInThisProcess: true,
         environment: PuenteEnvironment.production,
         maxRetries: maxRetries,
         baseRetryDelay: Duration.zero,
@@ -411,6 +413,7 @@ void main() {
       expect(
         () => PuenteConfig(
           apiKey: 'sk_test_x',
+          allowSecretKeyInThisProcess: true,
           environment: PuenteEnvironment.production,
           baseUrlOverride: Uri.parse('http://attacker.example.com/v1'),
         ),
@@ -439,6 +442,7 @@ void main() {
       expect(
         () => PuenteConfig(
           apiKey: 'sk_test_x',
+          allowSecretKeyInThisProcess: true,
           environment: PuenteEnvironment.production,
           baseUrlOverride: Uri.parse('https://staging.example.com/v1'),
         ),
