@@ -16,8 +16,8 @@ class InvalidArgumentException extends PuenteException {
   /// Name of the offending parameter (`'clabe'`, `'id'`, …).
   final String parameter;
 
-  /// The rejected value, echoed for debugging. Never contains a credential —
-  /// this guard only ever runs on path identifiers and enum-like fields.
+  /// The rejected value, kept for debugging. It is caller input (usually a
+  /// path identifier), so it is not part of [toString].
   final String value;
 
   /// Build an [InvalidArgumentException].
@@ -27,7 +27,9 @@ class InvalidArgumentException extends PuenteException {
     required this.value,
   });
 
+  /// Leaves [value] out: a rejected identifier can be personal data or a
+  /// credential pasted into the wrong field, and this string ends up in
+  /// logs. Read [value] directly when debugging.
   @override
-  String toString() =>
-      'InvalidArgumentException($parameter): $message (got "$value")';
+  String toString() => 'InvalidArgumentException($parameter): $message';
 }

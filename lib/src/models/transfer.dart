@@ -157,6 +157,13 @@ class Transfer extends Equatable {
         if (transferType != null) 'transfer_type': transferType,
       };
 
+  // Personal data (names, phones, emails, CLABEs, addresses, wallet
+  // addresses, free text) never goes into toString: debug output ends up in
+  // crash reports and logs. Equatable's stringify would print every prop.
+  @override
+  String toString() =>
+      'Transfer($id, ${status.wire}, $sourceAmount -> $targetAmount, <redacted>)';
+
   @override
   List<Object?> get props => [
         id,

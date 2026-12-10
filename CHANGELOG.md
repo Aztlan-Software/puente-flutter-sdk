@@ -1,5 +1,76 @@
 # Changelog
 
+## Unreleased - security fixes from the 2026-12 pen test
+
+Behaviour changes an app or server using the SDK can notice:
+
+- `PuenteConfig` refuses a live key (`sk_live_…`) in any environment, and
+  any `sk_` key for `production`, unless `allowSecretKeyInThisProcess: true`
+  is passed (server-side code only). A Flutter app in any build mode
+  (debug, profile, release, and `flutter test`) and every web build refuse
+  them even with the flag; only server-side Dart (the VM without `dart:ui`)
+  honours it. The prefix check ignores case and surrounding whitespace.
+  Apps authenticate with `tokenProvider` and the user's ID token.
+  `sk_testnet_…` on testnet is unchanged.
+- `baseUrlOverride` must be `https://` (or `http://` to loopback) with no
+  userinfo, query or fragment; any other scheme is refused.
+- `HttpTransport` never follows a redirect. On the Dart VM (iOS, Android,
+  desktop, servers) a 3xx becomes an `ApiException` and is not retried. On
+  the web the browser fails a redirected request without exposing the 3xx,
+  so it becomes a `TransportException`, and it is not retried: on the web
+  the SDK no longer retries any opaque `fetch` failure (a refused redirect,
+  a CORS refusal and a network failure look the same there). Timeouts,
+  `429` and `5xx` are still retried on every platform.
+- A timed-out attempt is now aborted (`package:http`'s `AbortableRequest`),
+  so its connection and partly read body are released. The minimum
+  `package:http` is now `1.5.0`.
+- `TransportException.message`, `.cause` and `toString()` no longer contain
+  the request's path or query (a CLABE, a `user_id`); they keep the method
+  and host. A `ClientException` cause is now a copy whose `uri` holds only
+  scheme, host and port, so it is no longer a `SocketException` too; any
+  other non-timeout cause is an opaque error naming the original type.
+- `WebhookVerifier` accepts only `t=…,v1=…` unless
+  `allowLegacyRawHex: true`; an out-of-range or signed timestamp is a
+  `WebhookException`, never a `RangeError`.
+- Error bodies of any shape surface as typed exceptions; a top-level or
+  nested `code` field now fills `ApiException.code`.
+- `Money` `+`, `-`, unary `-`, `Money.major` and `Money.fromDecimal` throw
+  `RangeError` on overflow (and past 2^53 on the web); on the web
+  `Money.fromJson` refuses an amount past 2^53 with a `FormatException`.
+  These web paths are now tested in Chrome.
+- On the web, `Money.fromDecimal('-0', …)` and `-Money.zero(…)` produced a
+  JavaScript negative zero that printed and JSON-encoded as `-0.0`; both
+  now give `0`. (On the web, a JSON amount written `100.0` or `1e3` is
+  still read as the integer it equals: the browser's JSON decoder cannot
+  tell them apart.)
+- `PuenteClient.withTransport` refuses a `MockTransport` behind a
+  production config, and in any release build. `dart.vm.product` is also
+  set by `dart compile exe` and AOT test runs, so a server-side AOT tool or
+  harness built on `MockTransport` now throws too.
+- `kyc.sendMockEvent` and `deposits.sendMockEvent` throw `StateError`
+  unless the client targets `mock` or `testnet`, or runs on a
+  `MockTransport`.
+- `MockTransport` answers `409 idempotency_key_reused` for a reused key with
+  a different request, and `403 user_mismatch` when a request names a user
+  other than the caller (`X-Puente-User-Id` or `actingUserId`). New opt-in
+  `strictOwnership` also refuses an unidentified caller (`400
+  user_required`).
+- `toString()` of models holding personal data, of `PuenteConfig` and of
+  `WebhookVerifier` no longer prints names, contacts, CLABEs, addresses,
+  free text, keys or secrets.
+- `packageVersion` (sent as `X-SDK-Version` and in `User-Agent`) is now
+  `0.9.0`, matching `pubspec.yaml`.
+- A `TransportException` from a throwing `tokenProvider` names only the
+  error type; the provider's message (which can quote a token) is dropped.
+- `InvalidArgumentException.toString()` no longer prints the rejected
+  value; read `.value` when debugging.
+- `Currency.fromCode` refuses non-ASCII input (`'uſd'` used to parse as
+  USD through Unicode upper-casing).
+- `WebhookVerifier` treats a whitespace-only secret like an empty one
+  (`misconfigured`).
+- Default idempotency keys always come from `Random.secure()`, even if
+  another package swaps the uuid package's global generator.
+
 ## 0.9.0 - 2026-10-12
 
 **Fee-inclusive quotes.** `quotes.create(feeInclusive: true)` treats the

@@ -8,11 +8,16 @@ import 'puente_exception.dart';
 /// back" case — UX should distinguish "the server is unreachable" from
 /// "the server said no."
 ///
-/// [cause] preserves the underlying error for debugging; never compare
+/// [cause] describes the underlying error for debugging; never compare
 /// against it for branching logic.
+///
+/// Neither [message], [cause] nor [toString] names the request's path
+/// segments or query values (a CLABE, a user id): they keep the HTTP
+/// method and the host only.
 class TransportException extends PuenteException {
-  /// Underlying error if available (e.g. `TimeoutException`,
-  /// `SocketException`, `HandshakeException`).
+  /// Underlying error if available, with the request URL redacted: a
+  /// `TimeoutException`, a `ClientException` whose `uri` keeps only the
+  /// scheme, host and port, or an opaque error naming the original type.
   final Object? cause;
 
   /// Build a [TransportException].
