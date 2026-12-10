@@ -24,15 +24,22 @@ Ignore file (TOML):
     [[ignore]]
     id = "GHSA-xxxx-xxxx-xxxx"      # advisory id as OSV reports it
     package = "block-buffer"        # package name
+    version = "0.12.0"              # the exact locked version it was judged for
     reason = "why it is not reached here"
     review_by = 2027-03-31          # TOML date or "YYYY-MM-DD"
 
-An entry past its review_by date fails the run. An entry that no longer
-matches any finding is reported (so it can be deleted) but does not fail.
+An entry covers one version of one package. A lockfile can hold several
+versions of a package, and the reason written for one of them says nothing
+about the others, so the same advisory on another version (a second copy
+in the tree, or the package after an upgrade) is open until someone judges
+it. An entry past its review_by date fails the run. An entry that no
+longer matches any finding is reported (so it can be deleted) but does not
+fail.
 
 Exit status: 0 clean; 1 advisories not ignored, an expired or malformed
-ignore entry; 2 usage or parse error, or (with --strict) the OSV API could
-not be reached. Without --strict a network failure is a warning, so a
+ignore entry; 2 usage or parse error, a lockfile in which no registry
+package was found (nothing would have been checked), or (with --strict)
+the OSV API could not be reached. Without --strict a network failure is a warning, so a
 laptop offline does not block anyone; CI passes --strict.
 """
 
@@ -53,6 +60,11 @@ except ModuleNotFoundError:  # pragma: no cover - Python < 3.11
 
 OSV_BATCH_URL = "https://api.osv.dev/v1/querybatch"
 OSV_BATCH_MAX = 1000
+# Follow-up pages asked for per batch. A package with more advisories than
+# this many pages hold does not exist; a response that keeps handing out
+# page tokens is a broken or hostile API, and must not spin until the job
+# times out.
+OSV_MAX_PAGES = 50
 USER_AGENT = "osv-check/1"
 TIMEOUT_S = 30
 
@@ -233,7 +245,11 @@ def query_osv(packages, post=_post_json) -> dict:
         ]
         pending = list(range(len(chunk)))
         tokens: dict = {}
+        rounds = 0
         while pending:
+            rounds += 1
+            if rounds > OSV_MAX_PAGES:
+                raise NetworkError(f"OSV API kept paging past {OSV_MAX_PAGES} pages")
             batch = []
             for i in pending:
                 q = dict(queries[i])
@@ -280,7 +296,7 @@ def load_ignores(path: str | None, today: _dt.date) -> tuple[list[dict], list[st
         if not isinstance(raw, dict):
             errors.append(f"{where}: not a table")
             continue
-        missing = [k for k in ("id", "package", "reason", "review_by") if not raw.get(k)]
+        missing = [k for k in ("id", "package", "version", "reason", "review_by") if not raw.get(k)]
         if missing:
             errors.append(f"{where}: missing {', '.join(missing)}")
             continue
@@ -299,12 +315,13 @@ def load_ignores(path: str | None, today: _dt.date) -> tuple[list[dict], list[st
         entry = {
             "id": str(raw["id"]),
             "package": str(raw["package"]),
+            "version": str(raw["version"]),
             "reason": str(raw["reason"]),
             "review_by": review_by,
         }
         if review_by < today:
             errors.append(
-                f"{where}: {entry['id']} ({entry['package']}) was due for review on "
+                f"{where}: {entry['id']} ({entry['package']} {entry['version']}) was due for review on "
                 f"{review_by.isoformat()}; re-check it and move the date, or remove it"
             )
         entries.append(entry)
@@ -318,7 +335,10 @@ def classify(findings: dict, ignores: list[dict]):
     for pkg, ids in sorted(findings.items()):
         for vid in ids:
             match = next(
-                (n for n, e in enumerate(ignores) if e["id"] == vid and e["package"] == pkg[1]),
+                (
+                    n for n, e in enumerate(ignores)
+                    if e["id"] == vid and e["package"] == pkg[1] and e["version"] == pkg[2]
+                ),
                 None,
             )
             if match is None:
@@ -364,6 +384,12 @@ def run(argv=None, post=_post_json, today=None, out=sys.stdout) -> int:
             say(f"ERROR: {e}")
             return 2
         say(f"{path}: {len(pkgs)} registry packages")
+        if not pkgs:
+            # An empty or oddly formatted lockfile would otherwise "pass"
+            # with nothing checked. None of the three repositories has a
+            # lockfile without registry packages.
+            say(f"ERROR: {path}: no registry package found; nothing would be checked")
+            return 2
         packages.extend(pkgs)
     packages = sorted(set(packages))
 
@@ -382,7 +408,7 @@ def run(argv=None, post=_post_json, today=None, out=sys.stdout) -> int:
     for (eco, name, ver), vid, reason in ignored:
         say(f"ignored:    {eco} {name} {ver}: {vid} ({reason})")
     for e in stale:
-        say(f"NOTE: ignore entry {e['id']} ({e['package']}) matches nothing any more; delete it")
+        say(f"NOTE: ignore entry {e['id']} ({e['package']} {e['version']}) matches nothing any more; delete it")
     if open_:
         status = 1
     say(
@@ -583,6 +609,17 @@ sdks:
             with self.assertRaises(NetworkError):
                 query_osv([("npm", "x", "1")], post=lambda u, p: {"results": []})
 
+        def test_endless_paging_is_cut(self):
+            calls = []
+
+            def post(url, payload):
+                calls.append(1)
+                return {"results": [{"vulns": [], "next_page_token": "again"} for _ in payload["queries"]]}
+
+            with self.assertRaises(NetworkError):
+                query_osv([("npm", "x", "1")], post=post)
+            self.assertEqual(len(calls), OSV_MAX_PAGES)
+
     class Cli(unittest.TestCase):
         today = _dt.date(2026, 12, 10)
 
@@ -616,38 +653,64 @@ sdks:
             self.assertIn("VULNERABLE: Pub http 1.6.0: GHSA-x", out)
 
         def test_ignored_advisory_passes(self):
-            ign = '[[ignore]]\nid = "GHSA-x"\npackage = "http"\nreason = "not reached"\nreview_by = 2027-01-01\n'
+            ign = '[[ignore]]\nid = "GHSA-x"\npackage = "http"\nversion = "1.6.0"\nreason = "not reached"\nreview_by = 2027-01-01\n'
             code, out = self._run({"pubspec.lock": pub}, ign, fake_post({("http", "1.6.0"): ["GHSA-x"]}))
             self.assertEqual(code, 0, out)
             self.assertIn("ignored:", out)
 
         def test_ignore_for_another_package_does_not_match(self):
-            ign = '[[ignore]]\nid = "GHSA-x"\npackage = "async"\nreason = "r"\nreview_by = 2027-01-01\n'
+            ign = '[[ignore]]\nid = "GHSA-x"\npackage = "async"\nversion = "1.6.0"\nreason = "r"\nreview_by = 2027-01-01\n'
             code, out = self._run({"pubspec.lock": pub}, ign, fake_post({("http", "1.6.0"): ["GHSA-x"]}))
             self.assertEqual(code, 1)
             self.assertIn("matches nothing", out)
 
         def test_expired_ignore_fails(self):
-            ign = '[[ignore]]\nid = "GHSA-x"\npackage = "http"\nreason = "r"\nreview_by = "2026-12-09"\n'
+            ign = '[[ignore]]\nid = "GHSA-x"\npackage = "http"\nversion = "1.6.0"\nreason = "r"\nreview_by = "2026-12-09"\n'
             code, out = self._run({"pubspec.lock": pub}, ign, fake_post({("http", "1.6.0"): ["GHSA-x"]}))
             self.assertEqual(code, 1)
             self.assertIn("was due for review", out)
 
         def test_review_date_today_is_not_expired(self):
-            ign = '[[ignore]]\nid = "GHSA-x"\npackage = "http"\nreason = "r"\nreview_by = 2026-12-10\n'
+            ign = '[[ignore]]\nid = "GHSA-x"\npackage = "http"\nversion = "1.6.0"\nreason = "r"\nreview_by = 2026-12-10\n'
             code, _ = self._run({"pubspec.lock": pub}, ign, fake_post({("http", "1.6.0"): ["GHSA-x"]}))
             self.assertEqual(code, 0)
 
         def test_malformed_ignore_fails(self):
             code, out = self._run({"pubspec.lock": pub}, '[[ignore]]\nid = "GHSA-x"\n')
             self.assertEqual(code, 1)
-            self.assertIn("missing package, reason, review_by", out)
+            self.assertIn("missing package, version, reason, review_by", out)
+
+        def test_ignore_without_a_version_fails(self):
+            ign = '[[ignore]]\nid = "GHSA-x"\npackage = "http"\nreason = "r"\nreview_by = 2027-01-01\n'
+            code, out = self._run({"pubspec.lock": pub}, ign, fake_post({("http", "1.6.0"): ["GHSA-x"]}))
+            self.assertEqual(code, 1)
+            self.assertIn("missing version", out)
+            self.assertIn("VULNERABLE: Pub http 1.6.0: GHSA-x", out)
+
+        def test_ignore_for_another_version_does_not_match(self):
+            # The same advisory on a version nobody judged stays open.
+            ign = '[[ignore]]\nid = "GHSA-x"\npackage = "http"\nversion = "1.5.0"\nreason = "r"\nreview_by = 2027-01-01\n'
+            code, out = self._run({"pubspec.lock": pub}, ign, fake_post({("http", "1.6.0"): ["GHSA-x"]}))
+            self.assertEqual(code, 1)
+            self.assertIn("VULNERABLE: Pub http 1.6.0: GHSA-x", out)
+            self.assertIn("NOTE: ignore entry GHSA-x (http 1.5.0) matches nothing", out)
+
+        def test_lockfile_with_no_registry_package_is_an_error(self):
+            # A Cargo.lock that parses to nothing must not pass, strict or not.
+            for extra in ((), ("--strict",)):
+                code, out = self._run({"Cargo.lock": "version = 4\n"}, extra=extra)
+                self.assertEqual(code, 2, out)
+                self.assertIn("no registry package found", out)
+            # pubspec.lock indented with four spaces: the parser reads nothing.
+            wide = pub.replace("\n  ", "\n    ")
+            code, out = self._run({"pubspec.lock": wide})
+            self.assertEqual(code, 2, out)
 
         def test_stale_ignore_is_reported_not_failed(self):
-            ign = '[[ignore]]\nid = "GHSA-old"\npackage = "http"\nreason = "r"\nreview_by = 2027-01-01\n'
+            ign = '[[ignore]]\nid = "GHSA-old"\npackage = "http"\nversion = "1.6.0"\nreason = "r"\nreview_by = 2027-01-01\n'
             code, out = self._run({"pubspec.lock": pub}, ign)
             self.assertEqual(code, 0)
-            self.assertIn("NOTE: ignore entry GHSA-old (http) matches nothing", out)
+            self.assertIn("NOTE: ignore entry GHSA-old (http 1.6.0) matches nothing", out)
 
         def test_network_failure_warns_locally_fails_strict(self):
             def down(url, payload):

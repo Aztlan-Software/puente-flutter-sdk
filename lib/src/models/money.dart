@@ -103,7 +103,9 @@ class Money extends Equatable {
       frac,
       'fromDecimal',
     );
-    return Money.fromMinor(sign * minor, currency);
+    // Not `sign * minor`: in JavaScript -1 * 0 is negative zero, which
+    // prints and JSON-encodes as "-0.0".
+    return Money.fromMinor(sign < 0 && minor != 0 ? -minor : minor, currency);
   }
 
   /// Zero in [currency].
@@ -150,6 +152,8 @@ class Money extends Equatable {
   ///
   /// Throws [RangeError] for the one int64 value that has no negation.
   Money operator -() {
+    // Negating zero in JavaScript gives negative zero; keep it plain 0.
+    if (minorUnits == 0) return Money.fromMinor(0, currency);
     _checkSafe(minorUnits, 'negate');
     final r = -minorUnits;
     // On the VM, -(-2^63) wraps back to -2^63.

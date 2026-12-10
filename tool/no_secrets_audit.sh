@@ -94,6 +94,12 @@ while IFS= read -r -d '' f; do
   [ -f "$f" ] || continue
   printf '%s\0' "$f"
 done <"$FILE_LIST" >"$FILTERED"
+# Every check below greps the files in this list. With no file in it they
+# would all "pass" having read nothing, so an empty list is an error.
+if [ ! -s "$FILTERED" ]; then
+  echo "no_secrets_audit: no file to scan (the file list is empty); not reporting a pass" >&2
+  exit 2
+fi
 
 scan() { # scan <extra-grep-flags-or-empty> <ERE> -> file:line hits, exits 0
   # shellcheck disable=SC2086  # $1 is intentionally word-split

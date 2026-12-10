@@ -17,6 +17,7 @@ jobs:
   gitleaks:
     name: Secret scan (gitleaks, full history)
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     env:
       GITLEAKS_VERSION: "8.30.1"
       # From gitleaks_8.30.1_checksums.txt on the v8.30.1 release.
@@ -47,6 +48,7 @@ jobs:
   osv-scanner:
     name: Dependency advisories (osv-scanner, pubspec.lock)
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     env:
       OSV_SCANNER_VERSION: "2.7.1"
       # From osv-scanner_SHA256SUMS on the v2.7.1 release.
@@ -79,6 +81,7 @@ jobs:
     # review_by; an expired entry fails). Sends only package names and
     # versions to the OSV API.
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:

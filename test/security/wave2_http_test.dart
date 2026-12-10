@@ -195,10 +195,12 @@ void main() {
     late HttpServer origin;
     late HttpServer target;
     late List<HttpHeaders> targetSaw;
+    late int originHits;
     late int redirectStatus;
 
     setUp(() async {
       targetSaw = [];
+      originHits = 0;
       target = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
       origin = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
       target.listen((req) async {
@@ -211,6 +213,7 @@ void main() {
         await req.response.close();
       });
       origin.listen((req) async {
+        originHits++;
         await req.drain<void>();
         req.response
           ..statusCode = redirectStatus
@@ -250,6 +253,9 @@ void main() {
           }
           await Future<void>.delayed(const Duration(milliseconds: 100));
           expect(targetSaw, isEmpty);
+          // maxRetries is 2, yet each request went out once: a 3xx is
+          // never retried, so a POST is never re-sent because of it.
+          expect(originHits, 2);
         });
       }
     }
@@ -266,11 +272,13 @@ void main() {
         await client.transfers.retrieve('tx_1');
         fail('expected ApiException');
       } on ApiException catch (e) {
+        expect(e, isNot(isA<TransportException>()));
         expect(e.statusCode, 307);
         _expectNoSecret(e, 'ApiException');
         _expectNoSecret(e.body, 'ApiException.body');
       }
       expect(targetSaw, isEmpty);
+      expect(originHits, 1);
     });
   });
 
@@ -279,14 +287,26 @@ void main() {
     late ServerSocket server;
     late List<Socket> sockets;
     late List<String> received;
+    // Completes when the client side of a connection goes away (FIN or
+    // reset), as seen by the server.
+    late List<Completer<void>> peerGone;
 
     Future<void> serve(void Function(Socket s) behave) async {
       sockets = [];
       received = [];
+      peerGone = [];
       server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
       server.listen((s) {
         sockets.add(s);
-        s.listen((d) => received.add(latin1.decode(d)), onError: (_) {});
+        final gone = Completer<void>();
+        peerGone.add(gone);
+        void markGone([Object? _]) {
+          if (!gone.isCompleted) gone.complete();
+        }
+
+        s.listen((d) => received.add(latin1.decode(d)),
+            onError: markGone, onDone: markGone);
+        s.done.then(markGone, onError: markGone);
         behave(s);
       });
     }
@@ -340,8 +360,9 @@ void main() {
       await expectTypedTimeout();
     });
 
-    test('a body that drips forever (chunked) is cut off by the timeout',
-        () async {
+    test(
+        'a body that drips forever (chunked) is cut off by the timeout and '
+        'the connection is released', () async {
       await serve((s) {
         s.write('HTTP/1.1 200 OK\r\n'
             'Content-Type: application/json\r\n'
@@ -355,6 +376,37 @@ void main() {
         addTearDown(timer.cancel);
       });
       await expectTypedTimeout();
+      // The transport is still open here (it is closed in tearDown), so
+      // only the abort can have dropped the connection. Without it the
+      // client keeps reading the drip into a growing buffer.
+      expect(peerGone, hasLength(1));
+      await expectLater(
+        peerGone.single.future.timeout(const Duration(seconds: 2)),
+        completes,
+        reason: 'the server never saw the timed-out connection close',
+      );
+    });
+
+    test('headers sent, body stalls: the connection is released too', () async {
+      await serve((s) {
+        s.write('HTTP/1.1 200 OK\r\n'
+            'Content-Type: application/json\r\n'
+            'Content-Length: 100000\r\n\r\n{"id":"');
+      });
+      await expectTypedTimeout();
+      await expectLater(
+        peerGone.single.future.timeout(const Duration(seconds: 2)),
+        completes,
+      );
+    });
+
+    test('no response at all: the connection is released too', () async {
+      await serve((_) {});
+      await expectTypedTimeout();
+      await expectLater(
+        peerGone.single.future.timeout(const Duration(seconds: 2)),
+        completes,
+      );
     });
 
     test('retries of a stalled POST reuse the same idempotency key', () async {
@@ -677,6 +729,169 @@ void main() {
       expect(keys[2], isNot(keys[0]), reason: 'a new call is a new key');
     });
   });
+
+  // -----------------------------------------------------------------------
+  group('a TransportException never names the request path or query', () {
+    // Fake values only: an 18-digit CLABE-shaped string and a user id.
+    const clabe = '012180012345678901';
+    const userId = 'usr_fake_4242';
+
+    void expectRedacted(TransportException e, String method, String host) {
+      final texts = {
+        'message': e.message,
+        'toString': e.toString(),
+        'cause': e.cause.toString(),
+      };
+      texts.forEach((what, text) {
+        expect(text, isNot(contains(clabe)), reason: '$what: $text');
+        expect(text, isNot(contains(userId)), reason: '$what: $text');
+        expect(text, isNot(contains('/clabe')), reason: '$what: $text');
+        expect(text, isNot(contains('/deposits')), reason: '$what: $text');
+        expect(text, isNot(contains('user_id=')), reason: '$what: $text');
+      });
+      expect(e.message, contains(method));
+      expect(e.message, contains(host));
+    }
+
+    test('a refused connection during a CLABE lookup (real socket)', () async {
+      // Bind and close at once: the port now refuses connections.
+      final probe = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      final port = probe.port;
+      await probe.close();
+      final client = PuenteClient(
+        config: _cfg(base: Uri.parse('http://127.0.0.1:$port/v1')),
+      );
+      addTearDown(client.close);
+      try {
+        await client.clabe.lookup(clabe);
+        fail('expected TransportException');
+      } on TransportException catch (e) {
+        expectRedacted(e, 'GET', '127.0.0.1:$port');
+        expect(e.cause, isA<http.ClientException>());
+        final uri = (e.cause! as http.ClientException).uri!;
+        expect(uri.host, '127.0.0.1');
+        expect(uri.toString(), isNot(contains(clabe)));
+      }
+    });
+
+    test('a client error whose message quotes the URL (user_id query)',
+        () async {
+      final client = PuenteClient(
+        config: _cfg(base: Uri.parse('https://api.example.test/v1')),
+        innerHttpClient: MockClient((req) async {
+          throw http.ClientException(
+              'connection reset while fetching ${req.url} '
+              '(path ${req.url.path}, user ${req.url.queryParameters['user_id']})',
+              req.url);
+        }),
+      );
+      addTearDown(client.close);
+      try {
+        await client.deposits.list(userId: userId);
+        fail('expected TransportException');
+      } on TransportException catch (e) {
+        expectRedacted(e, 'GET', 'api.example.test');
+        expect(e.toString(), contains('connection reset'));
+      }
+    });
+
+    test('any other error type is reduced to its type and redacted text',
+        () async {
+      final client = PuenteClient(
+        config: _cfg(base: Uri.parse('https://api.example.test/v1')),
+        innerHttpClient: MockClient((req) async {
+          throw StateError('boom at ${req.url}');
+        }),
+      );
+      addTearDown(client.close);
+      try {
+        await client.clabe.lookup(clabe);
+        fail('expected TransportException');
+      } on TransportException catch (e) {
+        expectRedacted(e, 'GET', 'api.example.test');
+        expect(e.cause.toString(), contains('StateError'));
+      }
+    });
+
+    test('redactUrlText removes the URL, its segments and query values', () {
+      final url = Uri.parse(
+          'https://api.example.test/v1/clabe/$clabe?user_id=$userId&limit=20');
+      final out = HttpTransport.redactUrlText(
+          'a $url b /v1/clabe/$clabe c $clabe d $userId e '
+          '${Uri.encodeQueryComponent(userId)}',
+          url);
+      expect(out, isNot(contains(clabe)));
+      expect(out, isNot(contains(userId)));
+      expect(out, startsWith('a '));
+    });
+  });
+
+  // -----------------------------------------------------------------------
+  group('timeouts and retries build a fresh, abortable request', () {
+    test('each attempt is a new AbortableRequest with the same key', () async {
+      final seen = <http.BaseRequest>[];
+      final bodies = <String>[];
+      final inner = _RawClient((req) async {
+        seen.add(req);
+        bodies.add(utf8.decode(await req.finalize().toBytes()));
+        if (seen.length == 1) {
+          throw http.ClientException('simulated reset', req.url);
+        }
+        return http.StreamedResponse(Stream.value(utf8.encode('{}')), 200,
+            headers: const {'content-type': 'application/json'});
+      });
+      final transport = HttpTransport(
+        config:
+            _cfg(base: Uri.parse('https://api.example.test/v1'), maxRetries: 1),
+        inner: inner,
+      );
+      addTearDown(transport.close);
+      final res = await transport.send(const PuenteRequest(
+          method: 'POST',
+          path: '/quotes',
+          body: {'a': 1},
+          idempotencyKey: 'idem-fresh-1'));
+      expect(res.statusCode, 200);
+      expect(seen, hasLength(2));
+      expect(identical(seen[0], seen[1]), isFalse);
+      for (final r in seen) {
+        expect(r, isA<http.AbortableRequest>());
+        expect((r as http.AbortableRequest).abortTrigger, isNotNull);
+        expect(r.followRedirects, isFalse);
+        expect(r.headers['Idempotency-Key'], 'idem-fresh-1');
+      }
+      expect(
+          identical((seen[0] as http.AbortableRequest).abortTrigger,
+              (seen[1] as http.AbortableRequest).abortTrigger),
+          isFalse);
+      expect(bodies[0], bodies[1]);
+    });
+
+    test('a timed-out attempt fires its abort trigger', () async {
+      final triggers = <Future<void>>[];
+      final transport = HttpTransport(
+        config: _cfg(
+          base: Uri.parse('https://api.example.test/v1'),
+          timeout: const Duration(milliseconds: 100),
+        ),
+        inner: _RawClient((req) async {
+          triggers.add((req as http.AbortableRequest).abortTrigger!);
+          // Never answers, and ignores the abort: the SDK's own timer must
+          // still end the call.
+          return Completer<http.StreamedResponse>().future;
+        }),
+      );
+      addTearDown(transport.close);
+      await expectLater(
+        transport.send(const PuenteRequest(method: 'GET', path: '/transfers')),
+        throwsA(isA<TransportException>()
+            .having((e) => e.cause, 'cause', isA<TimeoutException>())),
+      );
+      expect(triggers, hasLength(1));
+      await expectLater(
+          triggers.single.timeout(const Duration(seconds: 1)), completes);
+    });
+  });
 }
 
 const _slack = Duration(seconds: 3);
@@ -696,4 +911,15 @@ class _Recorder extends PuenteObserver {
 
   @override
   void onError(PuenteErrorEvent event) => events.add(event);
+}
+
+/// An [http.BaseClient] that hands the handler the SDK's own request
+/// object ([MockClient] copies it, losing its type).
+class _RawClient extends http.BaseClient {
+  _RawClient(this.handler);
+  final Future<http.StreamedResponse> Function(http.BaseRequest) handler;
+
+  @override
+  Future<http.StreamedResponse> send(http.BaseRequest request) =>
+      handler(request);
 }

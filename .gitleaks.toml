@@ -1,0 +1,18 @@
+# puente_railway gitleaks configuration.
+#
+# `useDefault = true` keeps the upstream gitleaks rules. The allowlist below
+# holds exact fixture values only (each anchored with ^...$), so any other
+# value still fails the scan.
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Made-up test fixtures and public on-chain addresses (no secret)"
+regexes = [
+    # An idempotency key literal in the deposits mock contract test.
+    '''^deposit-gesture-42$''',
+    # The USDC token contract on Base: a public address, used as a fixture
+    # in the deposit model tests.
+    '''^0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913$''',
+]

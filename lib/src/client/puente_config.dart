@@ -43,19 +43,20 @@ typedef PuenteTokenProvider = Future<String> Function();
 /// * **Mobile / Flutter / web** — pass [tokenProvider] and return the
 ///   signed-in user's own ID token from it (for example
 ///   `FirebaseAuth.instance.currentUser!.getIdToken()`). The SDK asks for a
-///   fresh token on every request attempt. The backend verifies the token
-///   and refuses any request that names a different user than the one the
-///   token belongs to (a sender, a payer, a `user_id`), so a client never
-///   needs a merchant key and cannot act for someone else.
+///   fresh token on every request attempt. Under the Puente API contract a
+///   request authenticated with a user's token acts only for that user; a
+///   request that names a different user (a sender, a payer, a `user_id`)
+///   is refused. An app should therefore never hold a merchant key.
 /// * **Server / CLI** — pass [apiKey]. `sk_` merchant keys are
 ///   **SERVER-SIDE ONLY**: anyone can extract a string from an app bundle,
 ///   and a merchant key can act for every user of the merchant.
 ///
 /// Guard rails on [apiKey]: a live key (`sk_live_…`) in any environment,
 /// and any `sk_` key in [PuenteEnvironment.production], is refused unless
-/// the caller passes `allowSecretKeyInThisProcess: true`. A compiled
-/// Flutter or web release build ignores that opt-in and refuses the key
-/// anyway. The key itself never appears in an error message.
+/// the caller passes `allowSecretKeyInThisProcess: true`. A Flutter app
+/// or any web build ignores that opt-in and refuses the key in every build
+/// mode (debug, profile, release). The key itself never appears in an
+/// error message.
 ///
 /// If both are supplied, [tokenProvider] wins — this eases migration from
 /// key-based to token-based auth. Supplying neither (outside
@@ -78,9 +79,8 @@ class PuenteConfig {
   /// in this process.
   ///
   /// Never set this in a Flutter or web app: a key in an app bundle is a
-  /// key anyone can extract. A compiled Flutter or web release build
-  /// ignores this flag and refuses the key, so setting it there only moves
-  /// the failure from review time to launch time.
+  /// key anyone can extract. Flutter (any build mode, `flutter test`
+  /// included) and every web build ignore this flag and refuse the key.
   final bool allowSecretKeyInThisProcess;
 
   /// Per-request bearer-token source for mobile-safe auth.
@@ -155,56 +155,91 @@ class PuenteConfig {
     _assertTransportIsEncrypted();
   }
 
-  /// True when this code runs inside a compiled Flutter or web release
-  /// build: an app bundle on a user's device, where a merchant key can be
-  /// extracted by anyone. `dart.library.ui` is defined by Flutter,
-  /// `dart.library.js_interop` by the web compilers, and `dart.vm.product`
-  /// by every release build (Flutter defines it for web release too).
-  static const bool _compiledClientRelease =
-      (bool.fromEnvironment('dart.library.ui') ||
-              bool.fromEnvironment('dart.library.js_interop')) &&
-          bool.fromEnvironment('dart.vm.product');
+  /// True when this code runs on Flutter: `dart.library.ui` is defined in
+  /// every Flutter build mode (debug, profile, release) and under
+  /// `flutter test`, and never by the plain Dart VM.
+  static const bool _runtimeIsFlutter = bool.fromEnvironment('dart.library.ui');
 
-  /// Test hook: treat this process as a compiled client release build.
+  /// True for every web build (dart2js, dart2wasm, DDC, `flutter build
+  /// web`, `dart compile js`, `webdev`), in every build mode.
+  static const bool _runtimeIsWeb =
+      bool.fromEnvironment('dart.library.js_interop') ||
+          bool.fromEnvironment('dart.library.html');
+
+  /// True when this process is a client runtime (Flutter or any web
+  /// build): code that ships to a user's device, where a string in the
+  /// bundle can be extracted by anyone. Server-side Dart (the VM without
+  /// `dart:ui`) is the only runtime where a live or production merchant
+  /// key can be accepted.
+  @visibleForTesting
+  static const bool runtimeIsClient = _runtimeIsFlutter || _runtimeIsWeb;
+
+  /// Test hook: treat this process as a client runtime.
   ///
   /// It can only make the key check stricter, never weaker, so leaving it
-  /// reachable outside tests opens nothing.
+  /// reachable outside tests opens nothing. (The name predates the rule
+  /// that a client runtime refuses the key in every build mode.)
   @visibleForTesting
   static bool debugAssumeCompiledClientRelease = false;
+
+  /// The key decision, as a pure function of its inputs.
+  ///
+  /// Returns `null` when [apiKey] may be used, otherwise the reason it is
+  /// refused (never the key). Only live keys (`sk_live_…`) and any `sk_`
+  /// key for [PuenteEnvironment.production] are checked; the prefix test
+  /// ignores case and surrounding whitespace.
+  ///
+  /// * In a client runtime ([isFlutter] or [isWeb]) such a key is refused
+  ///   in every build mode, whatever [allowSecretKeyInThisProcess] says.
+  /// * On server-side Dart it is accepted only with
+  ///   [allowSecretKeyInThisProcess].
+  @visibleForTesting
+  static String? secretKeyRefusal({
+    required String apiKey,
+    required PuenteEnvironment environment,
+    required bool allowSecretKeyInThisProcess,
+    required bool isFlutter,
+    required bool isWeb,
+  }) {
+    final key = apiKey.trim().toLowerCase();
+    final isLiveKey = key.startsWith('sk_live_');
+    final isProductionSecret =
+        environment == PuenteEnvironment.production && key.startsWith('sk_');
+    if (!isLiveKey && !isProductionSecret) return null;
+
+    final what = isLiveKey
+        ? 'a live merchant secret key (sk_live_...)'
+        : 'a merchant secret key (sk_...) for the production environment';
+    if (isFlutter || isWeb) {
+      return 'PuenteConfig: refusing $what in a Flutter or web app (any '
+          'build mode). Merchant keys are server-side only; authenticate '
+          'the app with tokenProvider and the signed-in user\'s ID token. '
+          'allowSecretKeyInThisProcess is ignored in client runtimes.';
+    }
+    if (!allowSecretKeyInThisProcess) {
+      return 'PuenteConfig: refusing $what. Merchant keys are server-side '
+          'only. In an app, use tokenProvider with the signed-in user\'s ID '
+          'token. In server-side code, pass allowSecretKeyInThisProcess: '
+          'true.';
+    }
+    return null;
+  }
 
   /// Refuse a merchant secret key where it does not belong.
   ///
   /// A mobile or web client authenticates with the user's own ID token
   /// through [tokenProvider]; a merchant key in an app bundle lets anyone
-  /// who unpacks the app act for every user of the merchant. Live keys and
-  /// production keys therefore need an explicit server-side opt-in, and a
-  /// compiled client release build refuses them even with the opt-in.
-  ///
-  /// The error names only the key's prefix class, never the key.
+  /// who unpacks the app act for every user of the merchant. See
+  /// [secretKeyRefusal] for the rule.
   void _assertKeyBelongsInThisProcess() {
-    final isLiveKey = apiKey.startsWith('sk_live_');
-    final isProductionSecret =
-        environment == PuenteEnvironment.production && apiKey.startsWith('sk_');
-    if (!isLiveKey && !isProductionSecret) return;
-
-    final what = isLiveKey
-        ? 'a live merchant secret key (sk_live_...)'
-        : 'a merchant secret key (sk_...) for the production environment';
-    if (_compiledClientRelease || debugAssumeCompiledClientRelease) {
-      throw ArgumentError(
-        'PuenteConfig: refusing $what in a compiled Flutter or web release '
-        'build. Merchant keys are server-side only; authenticate the app '
-        'with tokenProvider and the signed-in user\'s ID token. '
-        'allowSecretKeyInThisProcess is ignored in client builds.',
-      );
-    }
-    if (!allowSecretKeyInThisProcess) {
-      throw ArgumentError(
-        'PuenteConfig: refusing $what. Merchant keys are server-side only. '
-        'In an app, use tokenProvider with the signed-in user\'s ID token. '
-        'In server-side code, pass allowSecretKeyInThisProcess: true.',
-      );
-    }
+    final refusal = secretKeyRefusal(
+      apiKey: apiKey,
+      environment: environment,
+      allowSecretKeyInThisProcess: allowSecretKeyInThisProcess,
+      isFlutter: _runtimeIsFlutter || debugAssumeCompiledClientRelease,
+      isWeb: _runtimeIsWeb,
+    );
+    if (refusal != null) throw ArgumentError(refusal);
   }
 
   /// Refuse a base URL that could leak credentials or be misread.

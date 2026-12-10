@@ -104,10 +104,10 @@ final puente = PuenteClient(
 );
 ```
 
-The backend verifies the token and refuses a request that names a
-different user than the one the token belongs to (a sender, a payer, a
-`user_id`). An app therefore never needs a merchant key, and a modified
-app cannot act for someone else.
+Under the Puente API contract, a request authenticated with a user's ID
+token acts only for that user: a request that names a different user (a
+sender, a payer, a `user_id`) is refused. An app should never hold a
+merchant key.
 
 On a server, pass a merchant key instead:
 
@@ -123,15 +123,24 @@ final puente = PuenteClient(
 
 `PuenteConfig` refuses a live key (`sk_live_…`) in any environment, and
 any `sk_` key for `production`, unless `allowSecretKeyInThisProcess: true`
-is passed. A compiled Flutter or web release build ignores that flag and
-refuses the key: anyone can extract a string from an app bundle, and a
-merchant key acts for every user of the merchant. The key never appears
+is passed. A Flutter app (debug, profile and release, and under
+`flutter test`) and every web build ignore that flag and refuse the key:
+anyone can extract a string from an app bundle, and a merchant key acts
+for every user of the merchant. Only server-side Dart (the VM without
+`dart:ui`) honours it. The key never appears
 in an error message or in `PuenteConfig.toString()`.
 
 `baseUrlOverride` must be `https://` (or `http://` to a loopback host for
 local development) with no userinfo, query or fragment. The SDK never
 follows an HTTP redirect, so a credential is only ever sent to the host
-you configured.
+you configured. On the Dart VM (iOS, Android, desktop, servers) a 3xx
+surfaces as an `ApiException` and is not retried. On the web the browser
+fails a redirected request without showing the 3xx, so it surfaces as a
+`TransportException` and is not retried either (on the web the SDK does
+not retry any such opaque browser failure; timeouts, `429` and `5xx` are
+still retried). A timed-out attempt is aborted, and a
+`TransportException` names the method and host but never the request's
+path or query.
 
 The four `PuenteEnvironment` values map to:
 

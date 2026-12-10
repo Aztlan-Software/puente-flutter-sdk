@@ -33,6 +33,7 @@ jobs:
   build:
     needs: no-secrets-audit
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
@@ -57,3 +58,16 @@ jobs:
 
       - name: Run tests
         run: dart test
+
+      - name: Run the web tests in Chrome
+        # The app also runs in the browser, where integers are 53 bits and
+        # the HTTP client is `fetch`. The overflow checks, the redirect rule
+        # and the secret-key rule have web-only branches that the VM run
+        # above never executes. Chrome is preinstalled on the runner.
+        run: >-
+          dart test -p chrome
+          test/security/wave2_webhook_money_test.dart
+          test/models
+          test/transport/http_transport_platform_test.dart
+          test/transport/browser_redirect_test.dart
+          test/client/secret_key_rule_test.dart

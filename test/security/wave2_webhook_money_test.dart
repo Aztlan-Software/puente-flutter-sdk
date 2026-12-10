@@ -10,11 +10,20 @@ import 'package:test/test.dart';
 /// Second security wave (2026-12-10): webhook verifier and Money edges the
 /// first wave did not pin. Tests marked with an SW id failed before the
 /// matching fix.
+///
+/// This file runs on the Dart VM and in a browser
+/// (`dart test -p chrome`), so it holds no integer literal JavaScript
+/// cannot represent exactly. The 64-bit edges live in
+/// `wave2_money_vm_test.dart`.
 
-final _int64Max = BigInt.parse('9223372036854775807');
-final _int64Min = BigInt.parse('-9223372036854775808');
+/// True when compiled to JavaScript, where an `int` is a double and
+/// [Money] refuses anything past 2^53 - 1. (dart2wasm has 64-bit ints.)
+const bool _isJsInt = identical(0, 0.0);
 
-bool _fitsInt64(BigInt v) => v >= _int64Min && v <= _int64Max;
+/// Largest magnitude [Money] holds exactly on this platform.
+final _exactLimit = _isJsInt
+    ? BigInt.parse('9007199254740991')
+    : BigInt.parse('9223372036854775807');
 
 void main() {
   // -----------------------------------------------------------------------
@@ -263,47 +272,21 @@ void main() {
   group('Money: parser and arithmetic edges', () {
     const usd = Currency.usd;
 
-    test('int64 edges on add, sub and negate', () {
-      const max = 9223372036854775807;
-      const min = -9223372036854775807 - 1;
-      const mx = Money.fromMinor(max, usd);
-      const mn = Money.fromMinor(min, usd);
-      const one = Money.fromMinor(1, usd);
-      final zero = Money.zero(usd);
-      expect(() => mx + one, throwsRangeError);
-      expect(() => mn - one, throwsRangeError);
-      expect(() => mx - const Money.fromMinor(-1, usd), throwsRangeError);
-      expect(() => mn + const Money.fromMinor(-1, usd), throwsRangeError);
-      expect(() => zero - mn, throwsRangeError);
-      expect(() => -mn, throwsRangeError);
-      expect((mx + zero).minorUnits, max);
-      expect((mn + zero).minorUnits, min);
-      expect((mn - zero).minorUnits, min);
-      expect((mx + mn).minorUnits, -1);
-      expect((-mx).minorUnits, -max);
-      expect((zero - mx).minorUnits, -max);
-      expect((-zero).minorUnits, 0);
-      expect(() => Money.major(max ~/ 100 + 1, usd), throwsRangeError);
-      expect(Money.major(max ~/ 100, usd).minorUnits, max ~/ 100 * 100);
-      expect(() => Money.major(-(max ~/ 100) - 1, usd), throwsRangeError);
-    });
-
-    test('2^63 as a decimal string is refused, not wrapped', () {
-      for (final s in [
-        '9223372036854775808',
-        '92233720368547758.08',
-        '-92233720368547758.09',
-        '99999999999999999999999',
-        '9223372036854775807',
+    test('a negative zero never appears (it prints as -0.0 on the web)', () {
+      for (final m in [
+        Money.fromDecimal('-0', usd),
+        Money.fromDecimal('-0.00', usd),
+        Money.fromDecimal('-0.0001', usd),
+        Money.fromDecimal('-0', Currency.cetes),
+        -Money.zero(usd),
+        -Money.fromDecimal('0', usd),
       ]) {
-        expect(
-          () => Money.fromDecimal(s, usd),
-          throwsA(anyOf(isA<RangeError>(), isA<FormatException>())),
-          reason: s,
-        );
+        expect(m.minorUnits.toString(), '0');
+        expect(jsonEncode(m.toJson()),
+            '{"amount":0,"currency":"${m.currency.code}"}');
+        expect(m.format(withCode: false),
+            m.currency.decimals == 2 ? '0.00' : '0.000000');
       }
-      expect(Money.fromDecimal('92233720368547758.07', usd).minorUnits,
-          9223372036854775807);
     });
 
     test('negative, zero and fractional-minor inputs', () {
@@ -400,7 +383,7 @@ void main() {
         final magnitude = whole * BigInt.from(currency.scale) +
             (frac.isEmpty ? BigInt.zero : BigInt.parse(frac));
         final expected = negative ? -magnitude : magnitude;
-        if (magnitude <= _int64Max) {
+        if (magnitude <= _exactLimit) {
           expect(Money.fromDecimal(input, currency).minorUnits.toString(),
               expected.toString(),
               reason: '$input $currency');
@@ -414,49 +397,6 @@ void main() {
         }
       }
       expect(parsed, greaterThan(500), reason: 'the generator is too noisy');
-    });
-
-    test('property: add/sub match BigInt or throw RangeError, and round-trip',
-        () {
-      final rnd = Random(20261210);
-      int any64() {
-        // Mix full-range values with values near the edges and near zero.
-        switch (rnd.nextInt(4)) {
-          case 0:
-            return rnd.nextInt(1000) - 500;
-          case 1:
-            return 9223372036854775807 - rnd.nextInt(1000);
-          case 2:
-            return -9223372036854775807 - 1 + rnd.nextInt(1000);
-          default:
-            final hi = rnd.nextInt(1 << 32);
-            final lo = rnd.nextInt(1 << 32);
-            return (hi << 32) | lo; // any bit pattern, sign included
-        }
-      }
-
-      for (var i = 0; i < 20000; i++) {
-        final a = any64();
-        final b = any64();
-        final ma = Money.fromMinor(a, Currency.mxn);
-        final mb = Money.fromMinor(b, Currency.mxn);
-        final sum = BigInt.from(a) + BigInt.from(b);
-        final diff = BigInt.from(a) - BigInt.from(b);
-        if (_fitsInt64(sum)) {
-          final s = ma + mb;
-          expect(s.minorUnits.toString(), sum.toString());
-          expect((s - mb).minorUnits, a, reason: 'round-trip $a $b');
-        } else {
-          expect(() => ma + mb, throwsRangeError, reason: '$a + $b');
-        }
-        if (_fitsInt64(diff)) {
-          final d = ma - mb;
-          expect(d.minorUnits.toString(), diff.toString());
-          expect((d + mb).minorUnits, a, reason: 'round-trip $a $b');
-        } else {
-          expect(() => ma - mb, throwsRangeError, reason: '$a - $b');
-        }
-      }
     });
 
     test('cross-currency arithmetic throws; cross-currency values differ', () {
@@ -514,9 +454,11 @@ void main() {
         () {
       for (final raw in <String>[
         '{"amount":"100","currency":"USD"}',
-        '{"amount":100.0,"currency":"USD"}',
+        // In JavaScript 100.0 and 1e3 are the integers 100 and 1000 once
+        // decoded, so only the VM can tell them apart (see below).
+        if (!_isJsInt) '{"amount":100.0,"currency":"USD"}',
         '{"amount":100.5,"currency":"USD"}',
-        '{"amount":1e3,"currency":"USD"}',
+        if (!_isJsInt) '{"amount":1e3,"currency":"USD"}',
         '{"amount":9223372036854775808,"currency":"USD"}',
         '{"amount":-9223372036854775809,"currency":"USD"}',
         '{"amount":99999999999999999999999999,"currency":"USD"}',
@@ -551,14 +493,107 @@ void main() {
         }),
         throwsFormatException,
       );
-      // int64 edges themselves decode exactly.
-      expect(
-        Money.fromJson(
-                jsonDecode('{"amount":9223372036854775807,"currency":"USD"}')
-                    as Map<String, dynamic>)
-            .minorUnits,
-        9223372036854775807,
-      );
+      if (_isJsInt) {
+        // Same value, exactly: harmless, and documented as a web limit.
+        for (final raw in [
+          '{"amount":100.0,"currency":"USD"}',
+          '{"amount":1e3,"currency":"USD"}',
+        ]) {
+          expect(
+            Money.fromJson(jsonDecode(raw) as Map<String, dynamic>).minorUnits,
+            raw.contains('1e3') ? 1000 : 100,
+            reason: raw,
+          );
+        }
+      }
+    });
+  });
+
+  // -----------------------------------------------------------------------
+  group('Money: the 2^53 boundary (refused on the web, exact on the VM)', () {
+    const usd = Currency.usd;
+    const maxSafe = 9007199254740991; // 2^53 - 1
+    const twoTo53 = 9007199254740992; // 2^53, still exact in JavaScript
+
+    test('+ and - at 2^53 - 1 are exact everywhere, one past is refused', () {
+      const max = Money.fromMinor(maxSafe, usd);
+      const min = Money.fromMinor(-maxSafe, usd);
+      const one = Money.fromMinor(1, usd);
+      expect((max - one + one).minorUnits, maxSafe);
+      expect((min + one - one).minorUnits, -maxSafe);
+      expect((max + min).minorUnits, 0);
+      if (_isJsInt) {
+        expect(() => max + one, throwsRangeError);
+        expect(() => min - one, throwsRangeError);
+        expect(() => one - max - one - one, throwsRangeError);
+      } else {
+        expect((max + one).minorUnits, twoTo53);
+        expect((min - one).minorUnits, -twoTo53);
+      }
+    });
+
+    test('negation: 2^53 - 1 negates, an unsafe 2^53 is refused on the web',
+        () {
+      expect((-const Money.fromMinor(maxSafe, usd)).minorUnits, -maxSafe);
+      if (_isJsInt) {
+        expect(() => -const Money.fromMinor(twoTo53, usd), throwsRangeError);
+      } else {
+        expect((-const Money.fromMinor(twoTo53, usd)).minorUnits, -twoTo53);
+      }
+    });
+
+    test('* through Money.major at the boundary', () {
+      // 90071992547409 * 100 = 9007199254740900 <= 2^53 - 1.
+      expect(Money.major(90071992547409, usd).minorUnits, 9007199254740900);
+      expect(Money.major(-90071992547409, usd).minorUnits, -9007199254740900);
+      if (_isJsInt) {
+        expect(() => Money.major(90071992547410, usd), throwsRangeError);
+        expect(() => Money.major(-90071992547410, usd), throwsRangeError);
+        // A large factor that is itself unsafe.
+        expect(() => Money.major(twoTo53, usd), throwsRangeError);
+      } else {
+        expect(Money.major(90071992547410, usd).minorUnits, 9007199254741000);
+      }
+    });
+
+    test('fromDecimal at the boundary', () {
+      expect(Money.fromDecimal('90071992547409.91', usd).minorUnits, maxSafe);
+      expect(Money.fromDecimal('-90071992547409.91', usd).minorUnits, -maxSafe);
+      for (final s in [
+        '90071992547409.92',
+        '9007199254740992',
+        '9007199254740993',
+        '-9007199254740992',
+      ]) {
+        if (_isJsInt) {
+          expect(() => Money.fromDecimal(s, usd), throwsRangeError, reason: s);
+        } else {
+          expect(() => Money.fromDecimal(s, usd), returnsNormally, reason: s);
+        }
+      }
+      if (!_isJsInt) {
+        expect(Money.fromDecimal('90071992547409.92', usd).minorUnits, twoTo53);
+      }
+    });
+
+    test('fromJson at the boundary', () {
+      Money decode(String amount) =>
+          Money.fromJson(jsonDecode('{"amount":$amount,"currency":"USD"}')
+              as Map<String, dynamic>);
+      expect(decode('9007199254740991').minorUnits, maxSafe);
+      expect(decode('-9007199254740991').minorUnits, -maxSafe);
+      for (final a in [
+        '9007199254740992',
+        '9007199254740993',
+        '-9007199254740992',
+        '1e300',
+      ]) {
+        if (_isJsInt) {
+          expect(() => decode(a), throwsFormatException, reason: a);
+        } else if (a != '1e300') {
+          expect(decode(a).minorUnits.toString(), a, reason: a);
+        }
+      }
     });
   });
 }

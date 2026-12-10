@@ -47,18 +47,21 @@ abstract class ResourceBase {
 
   /// Refuse a mock-event call unless the target is a test environment.
   ///
-  /// Mock events approve a KYC session or credit a deposit on a
-  /// `VENDOR_MODE=mock` backend. They have no place in a production client,
-  /// and leaving them callable there invites a debug button that ships.
-  /// The environment comes from [environment] when the caller named one,
-  /// otherwise from the transport ([MockTransport] is the mock environment,
-  /// [HttpTransport] carries its config). Any other transport cannot prove
-  /// it is a test one, so the call is refused (fail closed).
+  /// Mock events drive a KYC session or a deposit through its test
+  /// lifecycle. They have no place in a production client, and leaving
+  /// them callable there invites a debug button that ships. A
+  /// [MockTransport] is always allowed: it serves fixtures and cannot move
+  /// money, whatever the config says. Otherwise the environment comes
+  /// from [environment] when the caller named one, or from the transport
+  /// ([HttpTransport] carries its config). Any other transport cannot
+  /// prove it is a test one, so the call is refused (fail closed).
   ///
-  /// Allowed: [PuenteEnvironment.mock] and [PuenteEnvironment.testnet].
+  /// Allowed: a [MockTransport], or [PuenteEnvironment.mock] and
+  /// [PuenteEnvironment.testnet].
   @protected
   void assertMockEventsAllowed(PuenteEnvironment? environment) {
     final t = transport;
+    if (t is MockTransport) return;
     final env = environment ??
         (t is MockTransport
             ? PuenteEnvironment.mock

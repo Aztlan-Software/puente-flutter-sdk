@@ -101,13 +101,14 @@ import 'puente_transport.dart';
 ///   `amount_above_maximum`, `deposits_disabled`, `illegal_state`).
 /// * Idempotency: a `POST`/`PUT` that repeats an `Idempotency-Key` with
 ///   the same method, path and body replays the stored response; the same
-///   key with anything different answers `409 idempotency_key_reused`, as
-///   the backend does (`Different body for same idempotency key`).
+///   key with a different method, path or body answers
+///   `409 idempotency_key_reused` (the API's documented JSON error shape).
 /// * Acting user: the caller is the `X-Puente-User-Id` request header, or
 ///   [actingUserId] when no header is sent. When the caller is known, a
 ///   request that names another user (`sender_user_id` or `user_id` in the
-///   body, `user_id` in the query) answers `403 user_mismatch`, the way the
-///   backend refuses a request whose user differs from the token's user.
+///   body, `user_id` in the query) answers `403 user_mismatch`: under the
+///   API contract a request acts only for the user it is authenticated
+///   as.
 ///   With [strictOwnership] on, a request that names a user while the
 ///   caller is unknown answers `400 user_required` too.
 ///
@@ -143,13 +144,13 @@ class MockTransport implements PuenteTransport {
   ///
   /// Off by default only because existing app tests send P2P transfers
   /// through the mock without saying who the caller is. New tests should
-  /// turn it on: the real backend knows the caller from the ID token and
-  /// refuses a request on someone else's behalf, and a mock that accepts
-  /// it hides that refusal.
+  /// turn it on: under the API contract the caller is the user the ID
+  /// token belongs to, and a request on someone else's behalf is refused;
+  /// a mock that accepts it hides that refusal.
   final bool strictOwnership;
 
   /// The signed-in user this mock acts for, standing in for the user the
-  /// backend reads from the ID token. A request's `X-Puente-User-Id`
+  /// ID token belongs to. A request's `X-Puente-User-Id`
   /// header wins over it. Set it to "sign in" a different user mid-test.
   String? actingUserId;
 
@@ -230,20 +231,18 @@ class MockTransport implements PuenteTransport {
     final method = request.method.toUpperCase();
     final path = request.path;
 
-    // The backend knows the caller from the ID token and refuses a request
-    // made on someone else's behalf. Checked before the idempotency replay
-    // so a stored response is never handed to a different user.
+    // A request may act only for its caller (see the class doc). Checked
+    // before the idempotency replay so a stored response is never handed
+    // to a different user.
     final ownershipRefusal = _checkActingUser(request);
     if (ownershipRefusal != null) return ownershipRefusal;
 
-    // Idempotent replay for unsafe methods, keyed on the key alone, as the
-    // backend does (`UNIQUE (merchant_id, idempotency_key)`). The stored
-    // fingerprint is method + path + body: the same request replays its
-    // response, and anything else under the same key is 409
-    // `idempotency_key_reused`. Replaying a different body as if it were
-    // the first one hid a real server refusal from the app's tests, and a
-    // key-only replay without the fingerprint would hand a POST /transfers
-    // the response of an earlier POST /quotes.
+    // Idempotent replay for unsafe methods. The cache is keyed on the
+    // Idempotency-Key and stores a fingerprint of the request (method,
+    // path and body): the same request replays its stored response, and a
+    // different request under the same key is 409
+    // `idempotency_key_reused`. An app test therefore sees the same
+    // refusal it would get from the API when it reuses a key by mistake.
     final key = request.idempotencyKey;
     String? fingerprint;
     if (key != null && (method == 'POST' || method == 'PUT')) {
@@ -253,7 +252,8 @@ class MockTransport implements PuenteTransport {
         if (cached.fingerprint != fingerprint) {
           return _jsonResponse(409, <String, dynamic>{
             'error': 'idempotency_key_reused',
-            'message': 'Different body for same idempotency key',
+            'message': 'this idempotency key was already used for a '
+                'different request',
           });
         }
         return cached.response;

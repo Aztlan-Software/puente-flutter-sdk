@@ -12,8 +12,8 @@ import 'resource_base.dart';
 /// * [createApplicant] is the ONLY merchant-credential call here — it
 ///   belongs behind your server. An app never holds an `sk_` key: it
 ///   authenticates with the signed-in user's own ID token through
-///   `PuenteConfig.tokenProvider`, and the backend refuses a request that
-///   names a different user than the token's. (`PuenteConfig` refuses
+///   `PuenteConfig.tokenProvider`; under the API contract a request that
+///   names a different user than the token's is refused. (`PuenteConfig` refuses
 ///   live and production `sk_` keys outside explicit server-side code.)
 ///   It returns the applicant bearer token exactly once.
 /// * Every other method authenticates as the APPLICANT: build the client
