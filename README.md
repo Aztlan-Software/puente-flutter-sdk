@@ -90,14 +90,57 @@ void main() async {
 
 ### Real backend (testnet)
 
+In an app (Flutter mobile or web), authenticate with the signed-in user's
+own ID token through `tokenProvider`. The SDK calls it on every request
+attempt, so a refreshed token is always used:
+
 ```dart
 final puente = PuenteClient(
   config: PuenteConfig.testnet(
-    apiKey: 'sk_testnet_…',
+    tokenProvider: () async =>
+        (await FirebaseAuth.instance.currentUser!.getIdToken())!,
     merchantId: 'merchant_pesito',
   ),
 );
 ```
+
+Under the Puente API contract, a request authenticated with a user's ID
+token acts only for that user: a request that names a different user (a
+sender, a payer, a `user_id`) is refused. An app should never hold a
+merchant key.
+
+On a server, pass a merchant key instead:
+
+```dart
+// Server-side code only.
+final puente = PuenteClient(
+  config: PuenteConfig.production(
+    apiKey: Platform.environment['PUENTE_API_KEY']!,
+    allowSecretKeyInThisProcess: true,
+  ),
+);
+```
+
+`PuenteConfig` refuses a live key (`sk_live_…`) in any environment, and
+any `sk_` key for `production`, unless `allowSecretKeyInThisProcess: true`
+is passed. A Flutter app (debug, profile and release, and under
+`flutter test`) and every web build ignore that flag and refuse the key:
+anyone can extract a string from an app bundle, and a merchant key acts
+for every user of the merchant. Only server-side Dart (the VM without
+`dart:ui`) honours it. The key never appears
+in an error message or in `PuenteConfig.toString()`.
+
+`baseUrlOverride` must be `https://` (or `http://` to a loopback host for
+local development) with no userinfo, query or fragment. The SDK never
+follows an HTTP redirect, so a credential is only ever sent to the host
+you configured. On the Dart VM (iOS, Android, desktop, servers) a 3xx
+surfaces as an `ApiException` and is not retried. On the web the browser
+fails a redirected request without showing the 3xx, so it surfaces as a
+`TransportException` and is not retried either (on the web the SDK does
+not retry any such opaque browser failure; timeouts, `429` and `5xx` are
+still retried). A timed-out attempt is aborted, and a
+`TransportException` names the method and host but never the request's
+path or query.
 
 The four `PuenteEnvironment` values map to:
 
@@ -226,7 +269,7 @@ class StdoutObserver extends PuenteObserver {
 }
 
 final puente = PuenteClient(
-  config: PuenteConfig.testnet(apiKey: '...'),
+  config: PuenteConfig.testnet(tokenProvider: () async => idToken()),
   observer: const StdoutObserver(),
 );
 ```
@@ -238,7 +281,7 @@ reach the observer.
 
 ```
 PuenteClient (facade)
- ├── PuenteConfig (env + apiKey + merchantId + timeout + retry)
+ ├── PuenteConfig (env + tokenProvider | server apiKey + merchantId + timeout + retry)
  ├── PuenteTransport (abstract) ── HttpTransport | MockTransport | <custom>
  ├── Resources (typed)
  │    ├── QuotesResource
@@ -259,8 +302,18 @@ for what each Puente backend route currently serves.
 
 This package is a typed client only: it holds **no secrets, credentials,
 or fee/FX math** — CI enforces this via `tool/no_secrets_audit.sh` (SRS
-FR-9). `sk_` API keys are server-side only; mobile apps must authenticate
-with `tokenProvider` instead.
+FR-9), which also checks repository hygiene, a runtime-dependency
+allowlist and APIs the SDK must never use; `tool/no_secrets_audit_selftest.sh`
+proves each check still fires. `sk_` API keys are server-side only; apps
+authenticate with `tokenProvider` and the user's ID token instead (see
+above).
+
+Other guard rails: `PuenteClient.withTransport` refuses a `MockTransport`
+behind a production config (and in any release build), and
+`kyc.sendMockEvent` / `deposits.sendMockEvent` throw unless the client
+targets the `mock` or `testnet` environment. `WebhookVerifier` accepts
+only the timestamped `t=…,v1=…` signature unless `allowLegacyRawHex: true`
+is passed.
 
 ## Contributing
 

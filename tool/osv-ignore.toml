@@ -1,0 +1,11 @@
+# Accepted OSV advisories for pubspec.lock, read by tool/osv_check.py.
+#
+# Empty on 2026-12-10: the lockfile has no advisory. Add an entry only
+# with a reason a reviewer can check; an entry past review_by fails CI.
+#
+# [[ignore]]
+# id = "GHSA-xxxx-xxxx-xxxx"
+# package = "name"
+# version = "1.2.3"   # the exact locked version the reason was written for
+# reason = "why the vulnerable code is not reached here"
+# review_by = 2027-03-31

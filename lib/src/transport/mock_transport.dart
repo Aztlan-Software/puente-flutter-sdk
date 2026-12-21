@@ -34,6 +34,10 @@ import 'puente_transport.dart';
 ///   units of the source currency at the fixture rate
 ///   (fx-spread and vendor fixtures are 0), and a destination amount
 ///   converted at the fixed [_fixtureRates] table.
+/// * Fee-inclusive quotes (`fee_inclusive: true`) → the requested amount
+///   is the total cost: the same fee comes out of it (capped at that
+///   amount, so an empty balance pays none), the remainder converts, and
+///   `source_amount_minor` is that remainder.
 /// * Transfers always take their amounts and fees **verbatim from the
 ///   stored quote** they reference — the mock never recomputes them.
 ///
@@ -95,8 +99,18 @@ import 'puente_transport.dart';
 ///   `quote_expired`, `quote_required`, `unsupported_asset`,
 ///   `capability_unavailable`, `amount_below_minimum`,
 ///   `amount_above_maximum`, `deposits_disabled`, `illegal_state`).
-/// * Idempotency: requests with the same `Idempotency-Key` on `POST`
-///   return the same stored response.
+/// * Idempotency: a `POST`/`PUT` that repeats an `Idempotency-Key` with
+///   the same method, path and body replays the stored response; the same
+///   key with a different method, path or body answers
+///   `409 idempotency_key_reused` (the API's documented JSON error shape).
+/// * Acting user: the caller is the `X-Puente-User-Id` request header, or
+///   [actingUserId] when no header is sent. When the caller is known, a
+///   request that names another user (`sender_user_id` or `user_id` in the
+///   body, `user_id` in the query) answers `403 user_mismatch`: under the
+///   API contract a request acts only for the user it is authenticated
+///   as.
+///   With [strictOwnership] on, a request that names a user while the
+///   caller is unknown answers `400 user_required` too.
 ///
 /// What's NOT modelled (and would mean the demo isn't testing the real
 /// thing): rate limits, network jitter, server-side validation beyond
@@ -109,6 +123,8 @@ class MockTransport implements PuenteTransport {
     this.settlementLatency = const Duration(seconds: 2),
     this.networkLatency = const Duration(milliseconds: 80),
     Map<String, double>? exchangeRates,
+    this.strictOwnership = false,
+    this.actingUserId,
   })  : _random = math.Random(seed),
         _uuid = const Uuid(),
         _rates = Map.unmodifiable(exchangeRates ?? _fixtureRates);
@@ -121,6 +137,22 @@ class MockTransport implements PuenteTransport {
   /// Simulated per-request latency. Set to [Duration.zero] in unit tests
   /// for snappier runs.
   final Duration networkLatency;
+
+  /// Refuse a request that names a user (a sender, a `user_id`) when the
+  /// caller is unknown (no `X-Puente-User-Id` header and no
+  /// [actingUserId]), with `400 user_required`.
+  ///
+  /// Off by default only because existing app tests send P2P transfers
+  /// through the mock without saying who the caller is. New tests should
+  /// turn it on: under the API contract the caller is the user the ID
+  /// token belongs to, and a request on someone else's behalf is refused;
+  /// a mock that accepts it hides that refusal.
+  final bool strictOwnership;
+
+  /// The signed-in user this mock acts for, standing in for the user the
+  /// ID token belongs to. A request's `X-Puente-User-Id`
+  /// header wins over it. Set it to "sign in" a different user mid-test.
+  String? actingUserId;
 
   final Map<String, double> _rates;
   final math.Random _random;
@@ -160,6 +192,10 @@ class MockTransport implements PuenteTransport {
   /// Dev fixture rates — the real rate ALWAYS comes from the backend
   /// quote. Fixed (never market-driven) so tests and demos are
   /// deterministic.
+  ///
+  /// Reais are anchored at **1 BRL = 3.45 MXN**, and the dollar legs are
+  /// derived from that and the peso rate rather than chosen separately, so
+  /// every route between the same two currencies prices alike.
   static const Map<String, double> _fixtureRates = <String, double>{
     'USD->MXN': 19.73,
     'MXN->USD': 1 / 19.73,
@@ -167,6 +203,12 @@ class MockTransport implements PuenteTransport {
     'USDC->USD': 1.0,
     'USDC->MXN': 19.73,
     'MXN->USDC': 1 / 19.73,
+    'BRL->MXN': 3.45,
+    'MXN->BRL': 1 / 3.45,
+    'USD->BRL': 19.73 / 3.45,
+    'BRL->USD': 3.45 / 19.73,
+    'USDC->BRL': 19.73 / 3.45,
+    'BRL->USDC': 3.45 / 19.73,
   };
 
   /// Dev fixture: cross-border flat fee, anchored to **$1.00 USD** — the
@@ -189,24 +231,40 @@ class MockTransport implements PuenteTransport {
     final method = request.method.toUpperCase();
     final path = request.path;
 
-    // Idempotent replay for unsafe methods. Keyed on (method, path,
-    // idempotency-key) — the real backend keys on request body hash + key,
-    // so a single logical retry replays; a naive key-only cache would
-    // mean a POST /transfers with the same key as an earlier POST /quotes
-    // silently returns the quote response (a real bug the reviewer
-    // caught).
+    // A request may act only for its caller (see the class doc). Checked
+    // before the idempotency replay so a stored response is never handed
+    // to a different user.
+    final ownershipRefusal = _checkActingUser(request);
+    if (ownershipRefusal != null) return ownershipRefusal;
+
+    // Idempotent replay for unsafe methods. The cache is keyed on the
+    // Idempotency-Key and stores a fingerprint of the request (method,
+    // path and body): the same request replays its stored response, and a
+    // different request under the same key is 409
+    // `idempotency_key_reused`. An app test therefore sees the same
+    // refusal it would get from the API when it reuses a key by mistake.
     final key = request.idempotencyKey;
-    String? cacheKey;
+    String? fingerprint;
     if (key != null && (method == 'POST' || method == 'PUT')) {
-      cacheKey = '$method $path $key';
-      final cached = _idempotencyCache[cacheKey];
-      if (cached != null) return cached.response;
+      fingerprint = '$method $path ${request.encodedBody()}';
+      final cached = _idempotencyCache[key];
+      if (cached != null) {
+        if (cached.fingerprint != fingerprint) {
+          return _jsonResponse(409, <String, dynamic>{
+            'error': 'idempotency_key_reused',
+            'message': 'this idempotency key was already used for a '
+                'different request',
+          });
+        }
+        return cached.response;
+      }
     }
 
     try {
       final response = await _route(method, path, request);
-      if (cacheKey != null) {
-        _idempotencyCache[cacheKey] = _CachedResponse(response, clock.now());
+      if (key != null && fingerprint != null) {
+        _idempotencyCache[key] =
+            _CachedResponse(response, clock.now(), fingerprint);
       }
       return response;
     } on _MockError catch (e) {
@@ -215,6 +273,46 @@ class MockTransport implements PuenteTransport {
         'message': e.message,
       });
     }
+  }
+
+  /// The caller for [request]: its `X-Puente-User-Id` header (any case),
+  /// otherwise [actingUserId].
+  String? _callerOf(PuenteRequest request) {
+    for (final entry in request.headers.entries) {
+      if (entry.key.toLowerCase() == 'x-puente-user-id') return entry.value;
+    }
+    return actingUserId;
+  }
+
+  /// Refuse a request that names a user other than the caller.
+  PuenteResponse? _checkActingUser(PuenteRequest request) {
+    final named = <String>{};
+    final body = request.body;
+    if (body is Map) {
+      for (final field in const ['sender_user_id', 'user_id']) {
+        final v = body[field];
+        if (v is String) named.add(v);
+      }
+    }
+    final queryUser = request.query['user_id'];
+    if (queryUser != null) named.add(queryUser);
+    if (named.isEmpty) return null;
+
+    final caller = _callerOf(request);
+    if (caller == null) {
+      if (!strictOwnership) return null;
+      return _jsonResponse(400, <String, dynamic>{
+        'error': 'user_required',
+        'message': 'the request names a user but the caller is unknown',
+      });
+    }
+    if (named.any((u) => u != caller)) {
+      return _jsonResponse(403, <String, dynamic>{
+        'error': 'user_mismatch',
+        'message': 'the request names a user other than the caller',
+      });
+    }
+    return null;
   }
 
   Future<PuenteResponse> _route(
@@ -331,21 +429,21 @@ class MockTransport implements PuenteTransport {
 
     // Fixture policy — mirrors the backend's DEFAULTS, documented above.
     // Not production truth: the real backend decides fees, FX, and legs.
-    final int destinationMinor;
+    final double? rate;
     final String fxRate;
-    final int flatFeeMinor;
+    final int policyFlatFeeMinor;
     final String transferType;
     final String currencyLeg;
     if (src.currency == tgtCurrency) {
       // Same-region P2P fixture: zero fee, rate "1", destination == source.
-      destinationMinor = src.minorUnits;
+      rate = null;
       fxRate = '1';
-      flatFeeMinor = 0;
+      policyFlatFeeMinor = 0;
       transferType = 'p2p_same_region';
       currencyLeg = 'USDC';
     } else {
       final pair = '${src.currency.code}->${tgtCurrency.code}';
-      final rate = _rates[pair];
+      rate = _rates[pair];
       if (rate == null) {
         throw _MockError(
           422,
@@ -353,18 +451,33 @@ class MockTransport implements PuenteTransport {
           'mock transport has no fixture rate for $pair',
         );
       }
-      destinationMinor =
-          (src.minorUnits * tgtCurrency.scale * rate ~/ src.currency.scale)
-              .toInt();
       fxRate = rate.toString();
-      flatFeeMinor = _usdAnchoredFlatFeeMinor(src.currency);
+      policyFlatFeeMinor = _usdAnchoredFlatFeeMinor(src.currency);
       transferType = 'cross_border';
       currencyLeg = tgtCurrency == Currency.mxn ? 'CETES' : 'USDC';
     }
+    // Fee-inclusive: the requested amount is the total cost, and the fee
+    // comes out of it before anything converts. The fee never exceeds that
+    // total — an empty balance pays nothing, one below the fee pays itself.
+    final feeInclusive = body['fee_inclusive'] == true;
+    final flatFeeMinor = feeInclusive
+        ? math.min(policyFlatFeeMinor, src.minorUnits)
+        : policyFlatFeeMinor;
     // Fixture components: fx-spread and vendor are always 0 in the mock.
     const fxSpreadFeeMinor = 0;
     const vendorFeeMinor = 0;
     final totalFeeMinor = flatFeeMinor + fxSpreadFeeMinor + vendorFeeMinor;
+    // The principal is what converts; total cost is always principal + fee.
+    final principal = feeInclusive
+        ? Money.fromMinor(src.minorUnits - totalFeeMinor, src.currency)
+        : src;
+    final int destinationMinor = rate == null
+        ? principal.minorUnits
+        : (principal.minorUnits *
+                tgtCurrency.scale *
+                rate ~/
+                src.currency.scale)
+            .toInt();
 
     final id = 'qt_${_uuid.v4().replaceAll('-', '').substring(0, 12)}';
     final now = clock.now();
@@ -372,13 +485,13 @@ class MockTransport implements PuenteTransport {
     final quote = <String, dynamic>{
       // Current backend shape (POST /v1/quotes response).
       'quote_id': id,
-      'source_amount_minor': src.minorUnits,
+      'source_amount_minor': principal.minorUnits,
       'source_currency': src.currency.code,
       'destination_amount_minor': destinationMinor,
       'destination_currency': tgtCurrency.code,
       'fx_rate': fxRate,
       'total_fee_minor': totalFeeMinor,
-      'total_cost_minor': src.minorUnits + totalFeeMinor,
+      'total_cost_minor': principal.minorUnits + totalFeeMinor,
       'expires_at': now.add(_quoteTtl).toUtc().toIso8601String(),
       'transfer_type': transferType,
       'currency_leg': currencyLeg,
@@ -391,7 +504,7 @@ class MockTransport implements PuenteTransport {
       },
       // Legacy shape, kept alongside so older parsers keep working.
       'id': id,
-      'source_amount': src.toJson(),
+      'source_amount': principal.toJson(),
       'target_amount': tgt.toJson(),
       'exchange_rate': double.parse(fxRate),
       'fee': Money.fromMinor(totalFeeMinor, src.currency).toJson(),
@@ -2239,5 +2352,8 @@ class _MockError implements Exception {
 class _CachedResponse {
   final PuenteResponse response;
   final DateTime cachedAt;
-  const _CachedResponse(this.response, this.cachedAt);
+
+  /// Method, path and encoded body of the request that stored [response].
+  final String fingerprint;
+  const _CachedResponse(this.response, this.cachedAt, this.fingerprint);
 }

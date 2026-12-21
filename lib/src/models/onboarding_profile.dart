@@ -138,6 +138,12 @@ class OnboardingAddress extends Equatable {
         if (country != null) 'country': country,
       };
 
+  // Personal data (names, phones, emails, CLABEs, addresses, wallet
+  // addresses, free text) never goes into toString: debug output ends up in
+  // crash reports and logs. Equatable's stringify would print every prop.
+  @override
+  String toString() => 'OnboardingAddress(country: $country, <redacted>)';
+
   @override
   List<Object?> get props => [line1, line2, city, state, postalCode, country];
 }
@@ -320,6 +326,13 @@ class OnboardingProfile extends Equatable {
       };
 
   bool get isLocked => fieldEditability == 'review_required';
+
+  // Personal data (names, phones, emails, CLABEs, addresses, wallet
+  // addresses, free text) never goes into toString: debug output ends up in
+  // crash reports and logs. Equatable's stringify would print every prop.
+  @override
+  String toString() => 'OnboardingProfile($applicantId, ${kycStatus.wire}, '
+      'complete: $complete, <redacted>)';
 
   @override
   List<Object?> get props => [

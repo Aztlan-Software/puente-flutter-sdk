@@ -33,9 +33,10 @@ import 'puente_remittance.dart';
 ///
 /// Example:
 /// ```dart
+/// // In an app: the signed-in user's own ID token, never a merchant key.
 /// final puente = PuenteClient(
 ///   config: PuenteConfig.testnet(
-///     apiKey: 'sk_testnet_…',
+///     tokenProvider: () async => (await currentUser.getIdToken())!,
 ///     merchantId: 'merchant_pesito',
 ///   ),
 /// );
@@ -102,6 +103,9 @@ class PuenteClient {
 
   /// Build with an explicit [PuenteTransport] — for tests, golden
   /// suites, or any consumer that wants to plug in a custom backend.
+  ///
+  /// Throws [StateError] for a [MockTransport] behind a production config,
+  /// or behind any config in a release build.
   PuenteClient.withTransport({
     required this.config,
     required PuenteTransport transport,
@@ -115,9 +119,9 @@ class PuenteClient {
         accounts = AccountsResource(transport),
         clabe = ClabeResource(transport),
         onboarding = OnboardingResource(transport),
-        kyc = KycResource(transport),
+        kyc = KycResource(transport, environment: config.environment),
         personalInfo = PersonalInfoResource(transport),
-        deposits = DepositsResource(transport),
+        deposits = DepositsResource(transport, environment: config.environment),
         remittance = PuenteRemittance(
           quotes: QuotesResource(transport),
           transfers: TransfersResource(transport),
@@ -130,6 +134,25 @@ class PuenteClient {
         'PuenteEnvironment.mock is dev/test-only and cannot be used in '
         'release builds',
       );
+    }
+    // The same fixtures behind a non-mock config are worse: the config says
+    // production, so every check that trusts `config.environment` believes
+    // the money is real while the transport invents it. Refuse a
+    // MockTransport for production in any build, and in a release build
+    // for every environment.
+    if (transport is MockTransport) {
+      if (config.environment == PuenteEnvironment.production) {
+        throw StateError(
+          'MockTransport cannot back a production PuenteConfig: the mock '
+          'serves invented fees and balances',
+        );
+      }
+      if (const bool.fromEnvironment('dart.vm.product')) {
+        throw StateError(
+          'MockTransport is dev/test-only and cannot be used in release '
+          'builds',
+        );
+      }
     }
   }
 

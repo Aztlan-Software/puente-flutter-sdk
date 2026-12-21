@@ -21,6 +21,10 @@ import 'currency.dart';
 /// twentyBucks + fifty; // OK
 /// twentyBucks + Money.major(50, Currency.mxn); // throws StateError
 /// ```
+///
+/// Arithmetic never wraps: a result outside the range the platform
+/// represents exactly (64-bit on the VM and in Flutter apps, 2^53 on the
+/// web) throws [RangeError].
 class Money extends Equatable {
   /// Signed minor-unit amount. e.g. `cents` for USD, `centavos` for MXN,
   /// `lamports` for SOL.
@@ -37,8 +41,10 @@ class Money extends Equatable {
   /// Example: `Money.major(50, Currency.usd)` → 50.00 USD (5000 cents).
   /// Note that this only accepts whole-major-unit amounts; for fractional
   /// values (`12.34`) use [Money.fromDecimal].
+  ///
+  /// Throws [RangeError] when the minor-unit amount would overflow.
   factory Money.major(int major, Currency currency) =>
-      Money.fromMinor(major * currency.scale, currency);
+      Money.fromMinor(_checkedMul(major, currency.scale, 'major'), currency);
 
   /// Build from a decimal string (`"12.34"`).
   ///
@@ -87,9 +93,19 @@ class Money extends Equatable {
     final fracFull = (fracPadded + ('0' * (decimals - fracPadded.length)))
         .substring(0, decimals);
 
+    // A digit string too long for an int is a FormatException from
+    // int.parse on the VM; on the web it would silently round, so check.
     final whole = int.parse(intPart);
     final frac = decimals == 0 ? 0 : int.parse(fracFull);
-    return Money.fromMinor(sign * (whole * currency.scale + frac), currency);
+    _checkSafe(whole, 'fromDecimal');
+    final minor = _checkedAdd(
+      _checkedMul(whole, currency.scale, 'fromDecimal'),
+      frac,
+      'fromDecimal',
+    );
+    // Not `sign * minor`: in JavaScript -1 * 0 is negative zero, which
+    // prints and JSON-encodes as "-0.0".
+    return Money.fromMinor(sign < 0 && minor != 0 ? -minor : minor, currency);
   }
 
   /// Zero in [currency].
@@ -116,19 +132,95 @@ class Money extends Equatable {
   ///
   /// Throws [StateError] when [other] has a different currency, to keep
   /// mismatch bugs loud.
+  /// Throws [RangeError] when the sum overflows.
   Money operator +(Money other) {
     _assertSameCurrency(other, '+');
-    return Money.fromMinor(minorUnits + other.minorUnits, currency);
+    return Money.fromMinor(
+        _checkedAdd(minorUnits, other.minorUnits, '+'), currency);
   }
 
   /// Same-currency subtraction.
+  ///
+  /// Throws [RangeError] when the difference overflows.
   Money operator -(Money other) {
     _assertSameCurrency(other, '-');
-    return Money.fromMinor(minorUnits - other.minorUnits, currency);
+    return Money.fromMinor(
+        _checkedSub(minorUnits, other.minorUnits, '-'), currency);
   }
 
   /// Negate in place.
-  Money operator -() => Money.fromMinor(-minorUnits, currency);
+  ///
+  /// Throws [RangeError] for the one int64 value that has no negation.
+  Money operator -() {
+    // Negating zero in JavaScript gives negative zero; keep it plain 0.
+    if (minorUnits == 0) return Money.fromMinor(0, currency);
+    _checkSafe(minorUnits, 'negate');
+    final r = -minorUnits;
+    // On the VM, -(-2^63) wraps back to -2^63.
+    if (minorUnits != 0 && r == minorUnits) _overflow('negate');
+    return Money.fromMinor(r, currency);
+  }
+
+  // ---- Overflow-checked integer arithmetic ---------------------------
+  //
+  // Dart's `int` wraps silently on the VM (64-bit two's complement), and on
+  // the web it is a JavaScript double that silently loses precision past
+  // 2^53. Either way a money amount would become a different amount with no
+  // error. These helpers throw instead. They use comparisons, not bit
+  // tricks, because bitwise operators truncate to 32 bits on the web.
+
+  /// True when compiled to JavaScript, where an int is a double.
+  static const bool _isWeb = identical(0, 0.0);
+
+  /// Largest integer a double represents exactly: 2^53 - 1.
+  static const int _maxSafeWebInt = 9007199254740991;
+
+  static Never _overflow(String op) => throw RangeError(
+      'Money $op: the amount is outside the range this platform '
+      'represents exactly');
+
+  static void _checkSafe(int v, String op) {
+    if (_isWeb && (v > _maxSafeWebInt || v < -_maxSafeWebInt)) _overflow(op);
+  }
+
+  static int _checkedAdd(int a, int b, String op) {
+    _checkSafe(a, op);
+    _checkSafe(b, op);
+    final r = a + b;
+    if (_isWeb) {
+      _checkSafe(r, op);
+    } else if ((a > 0 && b > 0 && r < 0) || (a < 0 && b < 0 && r >= 0)) {
+      _overflow(op);
+    }
+    return r;
+  }
+
+  static int _checkedSub(int a, int b, String op) {
+    _checkSafe(a, op);
+    _checkSafe(b, op);
+    final r = a - b;
+    if (_isWeb) {
+      _checkSafe(r, op);
+    } else if ((a >= 0 && b < 0 && r < 0) || (a < 0 && b > 0 && r >= 0)) {
+      _overflow(op);
+    }
+    return r;
+  }
+
+  static int _checkedMul(int a, int b, String op) {
+    _checkSafe(a, op);
+    _checkSafe(b, op);
+    if (a == 0 || b == 0) return 0;
+    final r = a * b;
+    if (_isWeb) {
+      _checkSafe(r, op);
+    } else if (r ~/ b != a || (b == -1 && -a == a)) {
+      // The second test: int64 min times -1 wraps to itself, and the
+      // division check alone cannot see it.
+      _overflow(op);
+    }
+    return r;
+  }
 
   void _assertSameCurrency(Money other, String op) {
     if (other.currency != currency) {
@@ -173,6 +265,12 @@ class Money extends Equatable {
     if (code is! String) {
       throw const FormatException(
         'Money.fromJson: missing/invalid "currency"',
+      );
+    }
+    // On the web a JSON number past 2^53 has already lost precision.
+    if (_isWeb && (raw > _maxSafeWebInt || raw < -_maxSafeWebInt)) {
+      throw const FormatException(
+        'Money.fromJson: "amount" is outside the exactly representable range',
       );
     }
     return Money.fromMinor(raw, Currency.fromCode(code));

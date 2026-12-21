@@ -63,6 +63,12 @@ class PreparedDeposit extends Equatable {
   /// already carries the prepare fields).
   Map<String, dynamic> toJson() => session.toJson();
 
+  // Personal data (names, phones, emails, CLABEs, addresses, wallet
+  // addresses, free text) never goes into toString: debug output ends up in
+  // crash reports and logs. Equatable's stringify would print every prop.
+  @override
+  String toString() => 'PreparedDeposit(${session.id}, <redacted>)';
+
   @override
   List<Object?> get props =>
       [session, approval, transaction, spender, providerRouteId];

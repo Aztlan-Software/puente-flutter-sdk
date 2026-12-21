@@ -1,3 +1,4 @@
+import '../client/puente_config.dart';
 import '../models/kyc_session.dart';
 import '../models/wallet_readiness.dart';
 import '../transport/puente_request.dart';
@@ -11,7 +12,13 @@ import 'resource_base.dart';
 /// [sendMockEvent]. Nothing in this resource can approve an applicant.
 class KycResource extends ResourceBase {
   /// Build the resource. Normally accessed as `client.kyc`.
-  KycResource(super.transport);
+  ///
+  /// [environment] gates [sendMockEvent]; when omitted it is read from the
+  /// transport (see [ResourceBase.assertMockEventsAllowed]).
+  KycResource(super.transport, {this.environment});
+
+  /// The environment this resource talks to, when known.
+  final PuenteEnvironment? environment;
 
   /// `POST /v1/kyc/sessions` — start (or resume) a verification session.
   ///
@@ -52,12 +59,16 @@ class KycResource extends ResourceBase {
   /// approve | reject | manual_review | expire | error`. Terminal
   /// sessions reject further events (409 `terminal_state`) — retry via a
   /// new [createSession].
+  ///
+  /// Throws [StateError] unless the client targets the mock or testnet
+  /// environment; nothing is sent in that case.
   Future<MockKycEventResult> sendMockEvent({
     required String sessionId,
     required String scenario,
     String? reason,
     String? idempotencyKey,
   }) async {
+    assertMockEventsAllowed(environment);
     final key = idempotencyKey ?? newIdempotencyKey();
     final response = await request(PuenteRequest(
       method: 'POST',

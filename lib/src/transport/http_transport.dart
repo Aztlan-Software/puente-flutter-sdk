@@ -3,8 +3,10 @@ import 'dart:math' as math;
 
 import 'package:clock/clock.dart';
 import 'package:http/http.dart' as http;
+import 'package:meta/meta.dart';
 
 import '../client/puente_config.dart';
+import '../exceptions/api_exception.dart';
 import '../exceptions/invalid_argument_exception.dart';
 import '../exceptions/transport_exception.dart';
 import '../observability/puente_observer.dart';
@@ -19,7 +21,9 @@ import 'puente_transport.dart';
 ///   [PuenteConfig.tokenProvider] on **every attempt** when configured
 ///   (mobile-safe short-lived session tokens), otherwise the static
 ///   [PuenteConfig.apiKey] (server-side `sk_` keys only; omitted when
-///   empty in mock mode).
+///   empty in mock mode). In an app, the token is the signed-in user's
+///   own ID token; under the API contract such a request acts only for
+///   that user.
 /// * `Content-Type` + `Accept` (`application/json`).
 /// * `User-Agent` + `X-SDK-Version` (from [PuenteConfig.userAgent]).
 /// * `X-Puente-Merchant-Id` when [PuenteConfig.merchantId] is set.
@@ -31,6 +35,12 @@ import 'puente_transport.dart';
 /// * `Retry-After` header — server-recommended wait wins when present.
 /// * Distinct [TransportException] (no response) vs [PuenteResponse]
 ///   with a non-2xx status (server answered).
+/// * Redirects are never followed (see [_sendOnce]), so credentials never
+///   travel to a host the caller did not name. On the Dart VM a 3xx is
+///   returned as-is; on the web the browser fails the request and the SDK
+///   throws a [TransportException] without retrying.
+/// * A timed-out attempt is aborted, releasing its connection.
+/// * A [TransportException] never names the request's path or query.
 ///
 /// Does NOT translate non-2xx into typed exceptions. That's the resource
 /// layer's job; transport just delivers bytes.
@@ -70,10 +80,12 @@ class HttpTransport implements PuenteTransport {
       } catch (e) {
         // A tokenProvider failure must not escape as a raw exception:
         // the SDK's contract is that transport-time failures surface as
-        // TransportException so callers only need one catch site.
+        // TransportException so callers only need one catch site. Only the
+        // error's type is kept: a provider's message can quote the token it
+        // failed to refresh, and this exception ends up in logs.
         throw TransportException(
-          'tokenProvider failed: $e',
-          cause: e,
+          'tokenProvider failed (${e.runtimeType})',
+          cause: _TokenProviderFailure(e.runtimeType),
           idempotencyKey: request.idempotencyKey,
         );
       }
@@ -121,20 +133,36 @@ class HttpTransport implements PuenteTransport {
       }
 
       // Decide whether to retry.
-      final shouldRetry = attempt <= config.maxRetries &&
-          (transportError != null || _isRetryableStatus(response?.statusCode));
+      final retryable = transportError != null
+          ? retriesTransportError(transportError, isWeb: _isWeb)
+          : _isRetryableStatus(response?.statusCode);
+      final shouldRetry = attempt <= config.maxRetries && retryable;
       if (!shouldRetry) {
         if (response != null) return response;
         // Out of retries on a transport error — translate now.
-        final cause = transportError ?? const _UnknownTransportError();
         final stack = transportStack ?? StackTrace.current;
+        // The wrapped error is rebuilt without the request's path and
+        // query: package:http prints the full URL, and SDK URLs can hold a
+        // CLABE or a user id. Only the method and host stay.
+        final cause = redactTransportCause(
+          transportError ?? const _UnknownTransportError(),
+          url,
+        );
+        final where = '${request.method.toUpperCase()} ${_hostOf(url)}';
+        final browserRefusal = _isWeb && transportError is http.ClientException;
         // Echo the idempotency key back. This is the ambiguous-outcome
-        // case (H-18): the request may have taken effect server-side even
+        // case: the request may have taken effect server-side even
         // though we never saw a response. Without the key the caller can
         // only retry with a freshly minted one, which the server reads as a
         // second, distinct operation — a double-send.
         final ex = TransportException(
-          'HTTP transport failed after $attempt attempt${attempt == 1 ? '' : 's'}: $cause',
+          browserRefusal
+              ? 'HTTP transport failed ($where): the browser refused or '
+                  'could not complete the request. On the web a redirect, a '
+                  'CORS refusal and a network failure look the same, so it '
+                  'was not retried: $cause'
+              : 'HTTP transport failed after $attempt '
+                  'attempt${attempt == 1 ? '' : 's'} ($where): $cause',
           cause: cause,
           idempotencyKey: request.idempotencyKey,
         );
@@ -165,29 +193,74 @@ class HttpTransport implements PuenteTransport {
     }
   }
 
+  /// True when compiled for the web (dart2js, dart2wasm, DDC), where
+  /// `package:http` sends through the browser's `fetch`.
+  static const bool _isWeb = bool.fromEnvironment('dart.library.js_interop');
+
+  /// Whether a failed attempt that got no response may be sent again.
+  ///
+  /// A timeout (the SDK's own [TimeoutException]) is retried everywhere.
+  /// On the Dart VM, a connection-level failure is retried too. On the web
+  /// a [http.ClientException] from `fetch` is not: the browser reports a
+  /// refused redirect (see [_sendOnce]), a CORS refusal and a network
+  /// failure with the same opaque error, and re-sending would repeat a
+  /// request because of a redirect. The caller gets a [TransportException]
+  /// at once and can retry with its `idempotencyKey`.
+  @visibleForTesting
+  static bool retriesTransportError(Object error, {required bool isWeb}) {
+    if (error is TimeoutException) return true;
+    if (isWeb && error is http.ClientException) return false;
+    return true;
+  }
+
+  /// Send one attempt, never following a redirect.
+  ///
+  /// `package:http` follows redirects by default, and `dart:io` copies the
+  /// request headers, `Authorization` included, onto the redirected
+  /// request. A 3xx from anything between the app and the API (a
+  /// misconfigured proxy, a captive portal, a hijacked DNS name) could then
+  /// walk the user's token or a merchant key to another host. The Puente
+  /// API does not answer with a redirect, so:
+  ///
+  /// * On the Dart VM (Flutter on iOS and Android, servers, CLIs) the 3xx
+  ///   comes back as-is: the resource layer turns it into an
+  ///   [ApiException], and it is not retried.
+  /// * On the web, `package:http` maps `followRedirects = false` to
+  ///   `fetch(redirect: 'error')`. The browser does not follow the
+  ///   redirect and does not show the 3xx to the page; the request fails
+  ///   with an opaque error. The SDK surfaces that as a
+  ///   [TransportException] and does not retry it (see
+  ///   [retriesTransportError]). Following instead would re-send the
+  ///   request, body included for a 307 or 308, to the new location with
+  ///   every custom header but `Authorization`.
+  ///
+  /// Each attempt builds a fresh [http.AbortableRequest]. When
+  /// [PuenteConfig.timeout] passes, the attempt is aborted, so the
+  /// connection and the partly read body are released instead of being
+  /// read in the background after the caller has moved on. The SDK's own
+  /// timer stays as a backstop for an injected client that ignores the
+  /// abort.
   Future<http.Response> _sendOnce(
     PuenteRequest request,
     Uri url,
     Map<String, String> headers,
   ) async {
     final method = request.method.toUpperCase();
-    Future<http.Response> future;
+    final abort = Completer<void>();
+    final http.Request req;
     switch (method) {
       case 'GET':
-        future = _client.get(url, headers: headers);
       case 'DELETE':
-        future = _client.delete(url, headers: headers);
       case 'HEAD':
-        future = _client.head(url, headers: headers);
+        req = http.AbortableRequest(method, url, abortTrigger: abort.future);
+        req.headers.addAll(headers);
       case 'POST':
-        future =
-            _client.post(url, headers: headers, body: request.encodedBody());
       case 'PUT':
-        future =
-            _client.put(url, headers: headers, body: request.encodedBody());
       case 'PATCH':
-        future =
-            _client.patch(url, headers: headers, body: request.encodedBody());
+        req = http.AbortableRequest(method, url, abortTrigger: abort.future);
+        req.headers.addAll(headers);
+        // Same body handling as `http.Client.post(body: String)`.
+        req.body = request.encodedBody();
       default:
         throw InvalidArgumentException(
           'unsupported HTTP method',
@@ -195,7 +268,80 @@ class HttpTransport implements PuenteTransport {
           value: method,
         );
     }
-    return future.timeout(config.timeout);
+    req
+      ..followRedirects = false
+      ..maxRedirects = 0;
+    Future<http.Response> attempt() async =>
+        http.Response.fromStream(await _client.send(req));
+    return attempt().timeout(config.timeout, onTimeout: () {
+      // Abort first, so the client drops the socket and the buffer; the
+      // abort error that follows on the abandoned future is ignored.
+      if (!abort.isCompleted) abort.complete();
+      throw TimeoutException(
+        'no complete response within the configured timeout',
+        config.timeout,
+      );
+    });
+  }
+
+  static String _hostOf(Uri url) =>
+      url.hasPort ? '${url.host}:${url.port}' : url.host;
+
+  /// Rebuild [error] so that nothing in it names the request's path or
+  /// query, which can carry a CLABE, a user id or other personal data.
+  ///
+  /// A [http.ClientException] stays a [http.ClientException] (its `uri`
+  /// keeps only scheme, host and port), a [TimeoutException] is kept as is
+  /// (the SDK wrote its message), and anything else becomes an opaque
+  /// error that names its type and its redacted text.
+  @visibleForTesting
+  static Object redactTransportCause(Object error, Uri url) {
+    if (error is TimeoutException) return error;
+    if (error is _TokenProviderFailure || error is _UnknownTransportError) {
+      return error;
+    }
+    if (error is http.ClientException) {
+      return _RedactedClientException(
+        redactUrlText(error.message, url),
+        _originOnly(url),
+      );
+    }
+    return _RedactedTransportError(
+      error.runtimeType.toString(),
+      redactUrlText(error.toString(), url),
+    );
+  }
+
+  static Uri _originOnly(Uri url) => Uri(
+        scheme: url.scheme,
+        host: url.host,
+        port: url.hasPort ? url.port : null,
+        path: '/…',
+      );
+
+  /// Remove every trace of [url]'s path segments and query from [text].
+  @visibleForTesting
+  static String redactUrlText(String text, Uri url) {
+    final pieces = <String>{
+      url.toString(),
+      url.replace(query: '').toString(),
+      url.path,
+      if (url.hasQuery) url.query,
+      for (final s in url.pathSegments) ...[s, Uri.encodeComponent(s)],
+      for (final e in url.queryParametersAll.entries)
+        for (final v in e.value) ...[v, Uri.encodeQueryComponent(v)],
+    }
+      // A one- or two-character piece ("v1", "/") carries no personal data
+      // and would shred unrelated words.
+      ..removeWhere((p) => p.length < 3);
+    // Longest first, so a full URL goes before the segments inside it.
+    final ordered = pieces.toList()
+      ..sort((a, b) => b.length.compareTo(a.length));
+    var out = text;
+    for (final p in ordered) {
+      out = out.replaceAll(p, '…');
+    }
+    return out;
   }
 
   Uri _buildUri(PuenteRequest request) {
@@ -327,4 +473,32 @@ class _UnknownTransportError implements Exception {
 
   @override
   String toString() => 'unknown transport error';
+}
+
+/// Cause of a [TransportException] raised when the tokenProvider threw.
+/// Names the error type only; the original message may hold a token.
+class _TokenProviderFailure implements Exception {
+  const _TokenProviderFailure(this.errorType);
+
+  final Type errorType;
+
+  @override
+  String toString() => 'tokenProvider threw $errorType';
+}
+
+/// A [http.ClientException] whose message and [uri] no longer name the
+/// request's path or query (see [HttpTransport.redactTransportCause]).
+class _RedactedClientException extends http.ClientException {
+  _RedactedClientException(super.message, super.uri);
+}
+
+/// Any other transport-time error, reduced to its type and redacted text.
+class _RedactedTransportError implements Exception {
+  const _RedactedTransportError(this.errorType, this.text);
+
+  final String errorType;
+  final String text;
+
+  @override
+  String toString() => text.startsWith(errorType) ? text : '$errorType: $text';
 }

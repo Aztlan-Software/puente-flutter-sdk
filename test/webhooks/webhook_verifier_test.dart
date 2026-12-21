@@ -13,6 +13,10 @@ import 'package:test/test.dart';
 void main() {
   const secret = 'whsec_test_secret';
   const verifier = WebhookVerifier(secret: secret);
+  // The raw-hex form has no timestamp (no replay protection) and is refused
+  // by default; the legacy groups below opt in explicitly.
+  const legacyVerifier =
+      WebhookVerifier(secret: secret, allowLegacyRawHex: true);
   final fixedNow = DateTime.parse('2026-06-11T12:00:00Z');
 
   String stripeSig(String payload, {DateTime? at, String? overrideSecret}) {
@@ -114,7 +118,8 @@ void main() {
         const payload =
             '{"type":"transfer.settled","data":{},"created_at":"2026-01-01T00:00:00Z"}';
         final sig = rawHexSig(payload);
-        final event = verifier.constructEvent(payload: payload, signature: sig);
+        final event =
+            legacyVerifier.constructEvent(payload: payload, signature: sig);
         expect(event.type, WebhookEventType.transferSettled);
       });
     });
@@ -124,7 +129,8 @@ void main() {
         const payload =
             '{"type":"transfer.settled","data":{},"created_at":"2026-01-01T00:00:00Z"}';
         final sig = 'sha256=${rawHexSig(payload)}';
-        final event = verifier.constructEvent(payload: payload, signature: sig);
+        final event =
+            legacyVerifier.constructEvent(payload: payload, signature: sig);
         expect(event.type, WebhookEventType.transferSettled);
       });
     });
@@ -135,7 +141,8 @@ void main() {
         const tampered = '{"type":"transfer.failed"}';
         final sig = rawHexSig(payload);
         expect(
-          () => verifier.constructEvent(payload: tampered, signature: sig),
+          () =>
+              legacyVerifier.constructEvent(payload: tampered, signature: sig),
           throwsA(isA<WebhookException>().having(
             (e) => e.reason,
             'reason',
@@ -154,7 +161,8 @@ void main() {
         // (32). A correct constant-time path returns false without
         // looking at content.
         expect(
-          () => verifier.constructEvent(payload: payload, signature: 'aa'),
+          () =>
+              legacyVerifier.constructEvent(payload: payload, signature: 'aa'),
           throwsA(isA<WebhookException>()),
         );
       });
@@ -166,7 +174,7 @@ void main() {
         // Same length as a valid sha256 hex (64 chars) but all zeros.
         final allZeros = '0' * 64;
         try {
-          verifier.constructEvent(payload: payload, signature: allZeros);
+          legacyVerifier.constructEvent(payload: payload, signature: allZeros);
           fail('expected WebhookException');
         } on WebhookException catch (e) {
           // The message is intentionally constant — no byte-position leak.
@@ -192,7 +200,7 @@ void main() {
     test('non-JSON payload throws WebhookException(invalidJson)', () {
       withClock(Clock.fixed(fixedNow), () {
         const payload = 'not-json-at-all';
-        final sig = rawHexSig(payload);
+        final sig = stripeSig(payload);
         expect(
           () => verifier.constructEvent(payload: payload, signature: sig),
           throwsA(isA<WebhookException>().having(

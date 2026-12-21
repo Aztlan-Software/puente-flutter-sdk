@@ -1,0 +1,95 @@
+name: Security
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    # Weekly, so a newly published advisory against a locked dependency
+    # shows up even when nobody pushes.
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  gitleaks:
+    name: Secret scan (gitleaks, full history)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GITLEAKS_VERSION: "8.30.1"
+      # From gitleaks_8.30.1_checksums.txt on the v8.30.1 release.
+      GITLEAKS_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          # Full history: a secret removed in a later commit is still leaked.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Download gitleaks and verify its checksum
+        run: |
+          set -euo pipefail
+          tarball="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl -fsSL -o "$RUNNER_TEMP/$tarball" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/${tarball}"
+          echo "${GITLEAKS_SHA256}  $RUNNER_TEMP/$tarball" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/gitleaks"
+          tar -xzf "$RUNNER_TEMP/$tarball" -C "$RUNNER_TEMP/gitleaks" gitleaks
+
+      - name: Scan every commit
+        # --redact keeps any finding's value out of the public log.
+        run: |
+          "$RUNNER_TEMP/gitleaks/gitleaks" git --redact --verbose \
+            --exit-code 1 --log-opts="--all" .
+
+  osv-scanner:
+    name: Dependency advisories (osv-scanner, pubspec.lock)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      OSV_SCANNER_VERSION: "2.7.1"
+      # From osv-scanner_SHA256SUMS on the v2.7.1 release.
+      OSV_SCANNER_SHA256: "fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8"
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+
+      - name: Download osv-scanner and verify its checksum
+        run: |
+          set -euo pipefail
+          bin="$RUNNER_TEMP/osv-scanner"
+          curl -fsSL -o "$bin" \
+            "https://github.com/google/osv-scanner/releases/download/v${OSV_SCANNER_VERSION}/osv-scanner_linux_amd64"
+          echo "${OSV_SCANNER_SHA256}  $bin" | sha256sum -c -
+          chmod +x "$bin"
+
+      - name: Scan the SDK lockfile
+        # The root lockfile is what an app inherits. example/ is a demo app
+        # that never ships. Accepted advisories, if any are ever needed, go
+        # in osv-scanner.toml with a one-line reason each.
+        run: |
+          "$RUNNER_TEMP/osv-scanner" scan source --lockfile=pubspec.lock
+
+  osv-check:
+    name: Dependency advisories (tool/osv_check.py, pubspec.lock)
+    # The same stdlib-Python checker the backend and the app run, so the
+    # three repos share one ignore-file format (id, package, reason,
+    # review_by; an expired entry fails). Sends only package names and
+    # versions to the OSV API.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+
+      - name: Self-test the checker
+        run: python3 tool/osv_check.py --self-test
+
+      - name: Check the SDK lockfile
+        # --strict: an unreachable OSV API fails the job.
+        run: python3 tool/osv_check.py --strict --ignore tool/osv-ignore.toml pubspec.lock

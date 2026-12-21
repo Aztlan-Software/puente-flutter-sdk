@@ -10,19 +10,22 @@ import '../models/webhook_event.dart';
 /// Verifies HMAC-SHA256 signatures on inbound webhook deliveries from
 /// Puente Railway.
 ///
-/// Supports two wire formats so the same verifier works across the
-/// product-shaped outbound webhooks (Stripe-style `t=<ts>,v1=<hex>`) and
-/// the raw-hex format Puente forwards from Etherfuse:
+/// Wire formats:
 ///
-/// 1. **Stripe-style** — header value `t=<unix_seconds>,v1=<hex>`. The
-///    timestamp is checked against [tolerance], then `<unix_seconds>.<payload>`
-///    is HMAC-signed and compared to `<hex>`.
-/// 2. **Raw hex** — header value is just the HMAC of the raw payload
-///    (with optional `sha256=` prefix). No timestamp.
+/// 1. **Stripe-style** (the default and the only one accepted unless the
+///    caller opts in) — header value `t=<unix_seconds>,v1=<hex>`. The
+///    timestamp is checked against [tolerance], then
+///    `<unix_seconds>.<payload>` is HMAC-signed and compared to `<hex>`.
+///    The signed timestamp is what makes a captured delivery useless to
+///    replay after [tolerance] has passed.
+/// 2. **Raw hex** (legacy, opt-in with [allowLegacyRawHex]) — header value
+///    is just the HMAC of the raw payload (with optional `sha256=`
+///    prefix). It carries no timestamp, so a captured delivery can be
+///    replayed forever; accept it only for a sender that cannot sign a
+///    timestamp, and de-duplicate on the event id yourself.
 ///
-/// The format is detected from the header shape — callers don't have to
-/// pick. Both comparisons use a constant-time byte-array compare to
-/// avoid the timing-attack class of bugs.
+/// Both comparisons use a constant-time byte-array compare to avoid the
+/// timing-attack class of bugs.
 ///
 /// Inject a custom [Clock] for deterministic tests:
 ///
@@ -40,11 +43,27 @@ class WebhookVerifier {
   /// minutes. Ignored for raw-hex format (which has no timestamp).
   final Duration tolerance;
 
+  /// Accept the legacy raw-hex signature, which has no timestamp and so no
+  /// replay protection. Off by default: a header without `t=` and `v1=` is
+  /// refused as [WebhookFailureReason.malformedHeader].
+  final bool allowLegacyRawHex;
+
   /// Build a [WebhookVerifier].
   const WebhookVerifier({
     required this.secret,
     this.tolerance = const Duration(minutes: 5),
+    this.allowLegacyRawHex = false,
   });
+
+  /// Never prints [secret]: a verifier is easy to log by accident.
+  @override
+  String toString() => 'WebhookVerifier(secret: <redacted>, '
+      'tolerance: ${tolerance.inSeconds}s, '
+      'allowLegacyRawHex: $allowLegacyRawHex)';
+
+  /// Largest timestamp accepted: 9999-12-31T23:59:59Z. Anything larger is
+  /// not a time, and multiplying it to milliseconds could overflow.
+  static const int _maxTimestampSeconds = 253402300799;
 
   /// Parse [payload] (the raw HTTP body, byte-for-byte) and verify it
   /// against [signature] (the header value the webhook delivery
@@ -58,7 +77,9 @@ class WebhookVerifier {
     required String payload,
     required String signature,
   }) {
-    if (secret.isEmpty) {
+    // Blank counts as missing: an unset environment variable often arrives
+    // as "" or a stray newline, and anyone can sign with that.
+    if (secret.trim().isEmpty) {
       throw const WebhookException(
         'webhook secret not configured',
         reason: WebhookFailureReason.misconfigured,
@@ -73,12 +94,18 @@ class WebhookVerifier {
       );
     }
 
-    // Branch on shape: `t=…,v1=…` is Stripe-style; everything else is
-    // treated as raw hex (with optional `sha256=` prefix).
+    // Branch on shape: `t=…,v1=…` is Stripe-style; anything else is the
+    // legacy raw hex (with optional `sha256=` prefix), which is refused
+    // unless the caller opted in, because it has no replay protection.
     if (trimmedSig.contains('t=') && trimmedSig.contains('v1=')) {
       _verifyStripeStyle(payload: payload, signature: trimmedSig);
-    } else {
+    } else if (allowLegacyRawHex) {
       _verifyRawHex(payload: payload, signature: trimmedSig);
+    } else {
+      throw const WebhookException(
+        'webhook signature must be the timestamped form t=<seconds>,v1=<hex>',
+        reason: WebhookFailureReason.malformedHeader,
+      );
     }
 
     // Signature OK — decode the event.
@@ -117,11 +144,20 @@ class WebhookVerifier {
       );
     }
 
-    final tsSeconds = int.tryParse(tStr);
-    if (tsSeconds == null) {
+    // Digits only, at most 12 of them: `int.tryParse` would also accept a
+    // sign, and a value past year 9999 made DateTime throw a raw
+    // RangeError (or the `* 1000` overflow) instead of a typed refusal.
+    if (tStr.isEmpty || tStr.length > 12 || !_isAllDigits(tStr)) {
       throw const WebhookException(
-        'Stripe-style signature timestamp is not an integer',
+        'Stripe-style signature timestamp is not a plain unsigned integer',
         reason: WebhookFailureReason.malformedHeader,
+      );
+    }
+    final tsSeconds = int.parse(tStr);
+    if (tsSeconds > _maxTimestampSeconds) {
+      throw const WebhookException(
+        'webhook signature timestamp is out of range',
+        reason: WebhookFailureReason.staleTimestamp,
       );
     }
     final ts = DateTime.fromMillisecondsSinceEpoch(
@@ -192,6 +228,13 @@ class WebhookVerifier {
       diff |= a[i] ^ b[i];
     }
     return diff == 0;
+  }
+
+  static bool _isAllDigits(String s) {
+    for (final c in s.codeUnits) {
+      if (c < 0x30 || c > 0x39) return false;
+    }
+    return true;
   }
 
   /// Decode a hex string into bytes; returns null on bad characters.

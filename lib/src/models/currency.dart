@@ -1,9 +1,14 @@
 /// Currencies the Puente Railway ledger tracks.
 ///
 /// Mirrors `puente_core::Currency` in the Rust workspace. Values are wired
-/// as UPPERCASE strings (`"USD"`, `"MXN"`, `"USDC"`, `"OUSD"`, `"CETES"`,
-/// `"SOL"`) on the JSON boundary so the Dart SDK and Rust server stay in
-/// sync without a schema translation layer.
+/// as UPPERCASE strings (`"USD"`, `"MXN"`, `"BRL"`, `"USDC"`, `"OUSD"`,
+/// `"CETES"`, `"SOL"`) on the JSON boundary so the Dart SDK and Rust server
+/// stay in sync without a schema translation layer.
+///
+/// One exception runs ahead of the server: [brl]. The mock transport prices
+/// it so Brazil can be built and demoed offline, but `puente_core` does not
+/// track reais yet, so the live backend rejects a BRL quote (422) until it
+/// does.
 ///
 /// **Minor units.** Every monetary amount in this SDK is an integer count of
 /// minor units. The number of decimal places per currency lives on the enum
@@ -15,6 +20,10 @@ enum Currency {
 
   /// Mexican pesos. 2 decimals (centavos).
   mxn('MXN', 2),
+
+  /// Brazilian reais. 2 decimals (centavos). Mock-priced only — see the
+  /// enum docs.
+  brl('BRL', 2),
 
   /// SPL USDC on Solana. 6 decimals.
   usdc('USDC', 6),
@@ -42,6 +51,14 @@ enum Currency {
   /// Throws [ArgumentError] if the code is not recognized. Callers that
   /// need a soft-fail path should catch and map to their own fallback.
   static Currency fromCode(String code) {
+    // ASCII only: Unicode upper-casing maps look-alikes onto real codes
+    // ('uſd' -> 'USD', with U+017F LATIN SMALL LETTER LONG S), so a string
+    // that a plain comparison says is not "USD" would still parse as USD.
+    for (final unit in code.codeUnits) {
+      if (unit > 0x7f) {
+        throw ArgumentError.value(code, 'code', 'unknown currency');
+      }
+    }
     final upper = code.toUpperCase();
     for (final c in Currency.values) {
       if (c.code == upper) return c;

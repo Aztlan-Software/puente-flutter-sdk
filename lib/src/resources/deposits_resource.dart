@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:clock/clock.dart';
 
+import '../client/puente_config.dart';
 import '../models/deposit_event.dart';
 import '../models/deposit_session.dart';
 import '../models/deposit_status.dart';
@@ -43,7 +44,13 @@ import 'resource_base.dart';
 ///   branching.
 class DepositsResource extends ResourceBase {
   /// Build the resource. Normally accessed as `client.deposits`.
-  DepositsResource(super.transport);
+  ///
+  /// [environment] gates [sendMockEvent]; when omitted it is read from the
+  /// transport (see [ResourceBase.assertMockEventsAllowed]).
+  DepositsResource(super.transport, {this.environment});
+
+  /// The environment this resource talks to, when known.
+  final PuenteEnvironment? environment;
 
   /// Derive a per-hop idempotency key from one base key, so a single
   /// user gesture maps to stable keys for every hop of the flow:
@@ -258,11 +265,15 @@ class DepositsResource extends ResourceBase {
   /// compliance_release | credit | sweep`. Unknown scenarios answer
   /// `400 invalid_request`; illegal transitions `409 illegal_state`.
   /// Returns the post-event session.
+  ///
+  /// Throws [StateError] unless the client targets the mock or testnet
+  /// environment; nothing is sent in that case.
   Future<DepositSession> sendMockEvent(
     String id,
     String scenario, {
     String? idempotencyKey,
   }) async {
+    assertMockEventsAllowed(environment);
     final key = idempotencyKey ?? newIdempotencyKey();
     final response = await request(PuenteRequest(
       method: 'POST',

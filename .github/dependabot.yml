@@ -1,0 +1,18 @@
+version: 2
+updates:
+  # Runtime and dev dependencies in pubspec.yaml / pubspec.lock. A new
+  # runtime dependency still has to be added to ALLOWED_DEPS in
+  # tool/no_secrets_audit.sh, so Dependabot can bump but not add one.
+  - package-ecosystem: "pub"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+
+  # Action pins in .github/workflows (full commit SHAs with a version
+  # comment; Dependabot updates both).
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5

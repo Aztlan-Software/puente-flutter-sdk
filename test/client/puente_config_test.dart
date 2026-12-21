@@ -13,8 +13,13 @@ void main() {
       expect(() => PuenteConfig.production(), throwsArgumentError);
     });
 
-    test('accepts apiKey alone (server-side sk_ keys)', () {
-      final config = PuenteConfig.production(apiKey: 'sk_live_x');
+    test('accepts apiKey alone (server-side sk_ keys, explicit opt-in)', () {
+      // A production / live key needs the server-side opt-in since the
+      // 2026-12 pen test; see test/security/pentest_2026_12_test.dart.
+      final config = PuenteConfig.production(
+        apiKey: 'sk_live_x',
+        allowSecretKeyInThisProcess: true,
+      );
       expect(config.apiKey, 'sk_live_x');
       expect(config.tokenProvider, isNull);
     });
