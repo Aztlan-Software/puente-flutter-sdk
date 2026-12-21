@@ -70,6 +70,10 @@ Behaviour changes an app or server using the SDK can notice:
   (`misconfigured`).
 - Default idempotency keys always come from `Random.secure()`, even if
   another package swaps the uuid package's global generator.
+- Dependencies: `equatable` is now `^3.0.0` (was `^2.0.5`). An app that
+  pins equatable 2 must move to 3 to resolve. The minimum Dart SDK
+  (`>=3.3.0`) is unchanged. Development only: `lints` `^6.1.0`, and CI runs
+  Dart 3.14.3.
 
 ## 0.9.0 - 2026-10-12
 

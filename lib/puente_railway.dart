@@ -28,7 +28,7 @@
 /// ```
 ///
 /// [puente]: https://github.com/Aztlan-Software/Puente
-library puente_railway;
+library;
 
 // Client + config.
 export 'src/client/puente_client.dart';
