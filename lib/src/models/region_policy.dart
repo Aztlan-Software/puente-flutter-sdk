@@ -50,8 +50,8 @@ enum IdentifierRequirementLevel {
 /// An identity document the backend policy allows for the region.
 class PolicyDocumentOption extends Equatable {
   /// Wire vocab: `us_drivers_license | us_state_id | us_passport |
-  /// mexican_passport | ine | foreign_passport | consular_id |
-  /// proof_of_address`.
+  /// mexican_passport | ine | foreign_passport | consular_id | brazilian_id |
+  /// cnh | brazilian_passport | crnm | proof_of_address`.
   final String documentType;
 
   /// Issuing countries accepted for this option; empty = any.
@@ -95,7 +95,7 @@ class PolicyDocumentOption extends Equatable {
 /// are absent from the policy are NOT collected at all (data minimization) —
 /// the app must not render fields for them.
 class PolicyIdentifierRequirement extends Equatable {
-  /// Wire vocab: `ssn | itin | curp | rfc | nss`.
+  /// Wire vocab: `ssn | itin | curp | cpf | rfc | nss`.
   final String identifierType;
   final IdentifierRequirementLevel requirement;
 
@@ -201,7 +201,7 @@ class RegionPolicy extends Equatable {
   final String? unsupportedReason;
   final String residenceCountry;
 
-  /// Pesito account region (`us` | `mx`); null when unsupported.
+  /// Pesito account region (`us` | `mx` | `br`); null when unsupported.
   final String? region;
   final int minAge;
   final List<String> corridors;

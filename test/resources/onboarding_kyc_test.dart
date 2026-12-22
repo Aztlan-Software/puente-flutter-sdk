@@ -3,7 +3,7 @@ import 'package:test/test.dart';
 
 /// End-to-end coverage of the onboarding/KYC/personal-info surface against
 /// the mock transport, which mirrors the Puente backend contract
-/// (kyc::router + policy 2026-07-07.1). Every error code asserted here is
+/// (kyc::router + policy 2026-12-22.1). Every error code asserted here is
 /// pinned to the backend's wire vocabulary.
 void main() {
   late PuenteClient client;
@@ -54,6 +54,33 @@ void main() {
           'esign_consent',
           'remittance_terms',
         ],
+      );
+
+  Future<OnboardingProfile> completeBrProfile() =>
+      client.onboarding.updateProfile(
+        legalFirstName: 'Ana',
+        legalLastName: 'Souza',
+        dateOfBirth: '1992-08-03',
+        addressLine1: 'Rua Augusta 100',
+        addressCity: 'São Paulo',
+        addressState: 'SP',
+        addressPostalCode: '01305-000',
+        addressCountry: 'BR',
+        residenceCountry: 'BR',
+        region: 'br',
+        transferCorridor: 'br_br',
+        intendedUse: 'personal_expenses',
+        sourceOfFunds: 'employment',
+        expectedVolumeBand: 'under_500',
+        sensitiveIdentifierType: 'cpf',
+        sensitiveIdentifierValue: '529.982.247-25',
+        documentType: 'cnh',
+        documentIssuingCountry: 'BR',
+      );
+
+  Future<void> consentBr() => client.onboarding.submitConsents(
+        disclosureVersion: '2026-12-22.1',
+        accepted: const ['terms_of_service', 'aviso_de_privacidade'],
       );
 
   group('applicants', () {
@@ -121,9 +148,32 @@ void main() {
           policy.disclosures.map((d) => d.id), contains('aviso_de_privacidad'));
     });
 
-    test('unsupported country returns a calm unsupported policy', () async {
+    test('BR policy requires a CPF and sends every Brazilian ID to review',
+        () async {
       await newApplicant();
       final policy = await client.onboarding.getPolicy(residenceCountry: 'BR');
+      expect(policy.supported, isTrue);
+      expect(policy.region, 'br');
+      expect(policy.corridors, ['br_br']);
+      expect(policy.documentOptions.map((d) => d.documentType),
+          ['brazilian_id', 'cnh', 'brazilian_passport', 'crnm']);
+      for (final d in policy.documentOptions) {
+        expect(d.issuingCountries, ['BR'], reason: d.documentType);
+        expect(d.legalReviewStatus, LegalReviewStatus.requiresLegalReview,
+            reason: d.documentType);
+        expect(d.manualReviewRequired, isTrue, reason: d.documentType);
+      }
+      final cpf = policy.identifierRequirements.single;
+      expect(cpf.identifierType, 'cpf');
+      expect(cpf.requirement, IdentifierRequirementLevel.required);
+      expect(cpf.reasonKey, 'kycWhyCpf');
+      expect(policy.disclosures.map((d) => d.id),
+          ['terms_of_service', 'aviso_de_privacidade']);
+    });
+
+    test('unsupported country returns a calm unsupported policy', () async {
+      await newApplicant();
+      final policy = await client.onboarding.getPolicy(residenceCountry: 'AR');
       expect(policy.supported, isFalse);
       expect(policy.unsupportedReason, 'region_not_supported');
       expect(policy.documentOptions, isEmpty);
@@ -204,7 +254,7 @@ void main() {
 
     test('unsupported residence is rejected calmly on write', () {
       expect(
-        () => client.onboarding.updateProfile(residenceCountry: 'BR'),
+        () => client.onboarding.updateProfile(residenceCountry: 'AR'),
         throwsA(isA<ValidationException>()
             .having((e) => e.code, 'code', 'region_not_supported')),
       );
@@ -229,6 +279,74 @@ void main() {
       expect(profile.toJson().toString(), isNot(contains('212456789')));
       expect(profile.toJson().toString(), isNot(contains('212-45-6789')));
       expect(profile.kycStatus, KycStatus.inProgress);
+    });
+
+    test('a profile in Brazil is not complete without a CPF', () async {
+      final without = await client.onboarding.updateProfile(
+        legalFirstName: 'Ana',
+        legalLastName: 'Souza',
+        dateOfBirth: '1992-08-03',
+        addressLine1: 'Rua Augusta 100',
+        addressCity: 'São Paulo',
+        addressState: 'SP',
+        addressPostalCode: '01305-000',
+        addressCountry: 'BR',
+        residenceCountry: 'BR',
+        region: 'br',
+        transferCorridor: 'br_br',
+        intendedUse: 'personal_expenses',
+        sourceOfFunds: 'employment',
+        expectedVolumeBand: 'under_500',
+        documentType: 'cnh',
+        documentIssuingCountry: 'BR',
+      );
+      expect(without.missing, ['sensitive_identifier']);
+
+      final profile = await client.onboarding.updateProfile(
+        sensitiveIdentifierType: 'cpf',
+        sensitiveIdentifierValue: '529.982.247-25',
+      );
+      expect(profile.complete, isTrue);
+      expect(profile.sensitiveIdentifier?.type, 'cpf');
+      expect(profile.sensitiveIdentifier?.last4, '4725');
+      expect(profile.toJson().toString(), isNot(contains('52998224725')));
+      expect(profile.requiresManualReview, isTrue);
+    });
+
+    group('a CPF must be real and in one of two shapes', () {
+      Future<OnboardingProfile> sendCpf(String value) =>
+          client.onboarding.updateProfile(
+            residenceCountry: 'BR',
+            sensitiveIdentifierType: 'cpf',
+            sensitiveIdentifierValue: value,
+          );
+
+      for (final value in const ['529.982.247-25', '52998224725']) {
+        test('accepts $value', () async {
+          final profile = await sendCpf(value);
+          expect(profile.sensitiveIdentifier?.type, 'cpf');
+          expect(profile.sensitiveIdentifier?.last4, '4725');
+        });
+      }
+
+      const refused = <String, String>{
+        'all ones': '111.111.111-11',
+        'all zeros': '000.000.000-00',
+        'a wrong check digit': '529.982.247-24',
+        'separators in the wrong places': '5-2.9 9822472-5',
+        'leading separators': '--52998224725',
+        'letters': 'abcd1234',
+        'a tab': '529.982.247-25\t',
+      };
+      for (final entry in refused.entries) {
+        test('refuses ${entry.key}', () {
+          expect(
+            () => sendCpf(entry.value),
+            throwsA(isA<ValidationException>()
+                .having((e) => e.code, 'code', 'invalid_identifier_value')),
+          );
+        });
+      }
     });
 
     test('ITIN satisfies the US one-of group', () async {
@@ -505,6 +623,113 @@ void main() {
             .having((e) => e.statusCode, 'statusCode', 404)
             .having((e) => e.code, 'code', 'no_session')),
       );
+    });
+  });
+
+  group('Brazil and a change of residence', () {
+    setUp(() async => newApplicant());
+
+    test('approving a complete Brazilian applicant ends in manual review',
+        () async {
+      final profile = await completeBrProfile();
+      expect(profile.complete, isTrue);
+      await consentBr();
+      final session = await client.kyc.createSession();
+      final result = await client.kyc
+          .sendMockEvent(sessionId: session.sessionId, scenario: 'approve');
+      expect(result.status, VerificationSessionStatus.approved);
+      expect(result.kycStatus, KycStatus.manualReview);
+      expect((await client.kyc.walletReadiness()).ready, isFalse);
+    });
+
+    test('BR has its own disclosure version; US and MX keep theirs', () async {
+      final br = await client.onboarding.getPolicy(residenceCountry: 'BR');
+      expect(br.disclosureVersion, '2026-12-22.1');
+      expect(br.disclosures.map((d) => d.version).toSet(), {'2026-12-22.1'});
+      for (final country in const ['US', 'MX']) {
+        final policy =
+            await client.onboarding.getPolicy(residenceCountry: country);
+        expect(policy.disclosureVersion, '2026-07-07.1', reason: country);
+        expect(
+            policy.disclosures.map((d) => d.version).toSet(), {'2026-07-07.1'},
+            reason: country);
+      }
+    });
+
+    test('a move from MX to BR clears the consent', () async {
+      await client.onboarding.updateProfile(residenceCountry: 'MX');
+      await client.onboarding.submitConsents(
+        disclosureVersion: '2026-07-07.1',
+        accepted: const ['terms_of_service', 'aviso_de_privacidad'],
+      );
+      expect((await client.onboarding.getProfile()).consent.current, isTrue);
+
+      final moved =
+          await client.onboarding.updateProfile(residenceCountry: 'BR');
+      expect(moved.consent.current, isFalse);
+      expect(moved.consent.consentAt, isNull);
+      expect((await client.kyc.walletReadiness()).missing,
+          contains('consent_required'));
+      final policy = await client.onboarding.getPolicy();
+      expect(policy.disclosureVersion, '2026-12-22.1');
+
+      // The MX version is stale for a resident of Brazil.
+      await expectLater(
+        client.onboarding.submitConsents(
+          disclosureVersion: '2026-07-07.1',
+          accepted: const ['terms_of_service', 'aviso_de_privacidade'],
+        ),
+        throwsA(isA<ApiException>()
+            .having((e) => e.statusCode, 'statusCode', 409)
+            .having((e) => e.code, 'code', 'stale_disclosure_version')),
+      );
+      await consentBr();
+      expect((await client.onboarding.getProfile()).consent.current, isTrue);
+    });
+
+    test('a move from MX to BR clears the corridor and document it leaves',
+        () async {
+      final mx = await client.onboarding.updateProfile(
+        residenceCountry: 'MX',
+        transferCorridor: 'mx_us',
+        documentType: 'ine',
+        documentIssuingCountry: 'MX',
+      );
+      expect(mx.missing, isNot(contains('transfer_corridor')));
+      expect(mx.missing, isNot(contains('document')));
+
+      final moved =
+          await client.onboarding.updateProfile(residenceCountry: 'BR');
+      expect(moved.missing, containsAll(['transfer_corridor', 'document']));
+      expect(moved.transferCorridor, isNull);
+      expect(moved.document, isNull);
+
+      // A corridor sent with the move is kept.
+      await client.onboarding.updateProfile(
+        residenceCountry: 'MX',
+        transferCorridor: 'mx_us',
+      );
+      final again = await client.onboarding.updateProfile(
+        residenceCountry: 'BR',
+        transferCorridor: 'br_br',
+      );
+      expect(again.transferCorridor, 'br_br');
+      expect(again.missing, isNot(contains('transfer_corridor')));
+    });
+
+    test('approving a profile left incomplete by a move ends in manual review',
+        () async {
+      await completeUsProfile();
+      await consent();
+      final session = await client.kyc.createSession();
+      // The session is open; the residence changes before the verdict.
+      final moved =
+          await client.onboarding.updateProfile(residenceCountry: 'MX');
+      expect(moved.requiresManualReview, isFalse);
+      expect(moved.missing, isNotEmpty);
+      final result = await client.kyc
+          .sendMockEvent(sessionId: session.sessionId, scenario: 'approve');
+      expect(result.kycStatus, KycStatus.manualReview);
     });
   });
 

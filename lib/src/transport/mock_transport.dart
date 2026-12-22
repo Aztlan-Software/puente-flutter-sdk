@@ -67,7 +67,7 @@ import 'puente_transport.dart';
 ///   testing.
 /// * Onboarding/KYC (`/onboarding/*`, `/kyc/*`, `/wallet/readiness`,
 ///   `/me/personal-info*`) — mirrors the Puente KYC surface (migration
-///   0012 + `kyc::router`): region policy (US/MX; unsupported countries
+///   0012 + `kyc::router`): region policy (US/MX/BR; unsupported countries
 ///   come back calm with `supported=false`), profile validation
 ///   (underage → 422 `underage`, region-mismatched identifiers/documents
 ///   → 422, approved profiles → 409 `profile_locked`), versioned
@@ -798,16 +798,27 @@ class MockTransport implements PuenteTransport {
   // -------------------------------------------------- onboarding / kyc ----
   //
   // Fixture policy: mirrors the Puente backend DEFAULTS (kyc::policy
-  // POLICY_VERSION 2026-07-07.1) — same error codes, same wire shapes,
+  // POLICY_VERSION 2026-12-22.1) — same error codes, same wire shapes,
   // same state machine. The mock never approves on its own; outcomes are
   // driven exclusively through /kyc/sessions/:id/mock-events, exactly like
   // the VENDOR_MODE=mock backend.
 
   /// Mirrors `kyc::policy::POLICY_VERSION`.
-  static const String kycPolicyVersion = '2026-07-07.1';
+  static const String kycPolicyVersion = '2026-12-22.1';
 
-  /// Mirrors `kyc::policy::DISCLOSURE_VERSION`.
+  /// Mirrors `kyc::policy::DISCLOSURE_VERSION` for the US and MX. Older than
+  /// the policy: adding Brazil changed no text anyone there had agreed to.
   static const String kycDisclosureVersion = '2026-07-07.1';
+
+  /// The disclosure version of the BR policy. Brazil has its own disclosure
+  /// set (`aviso_de_privacidade` among it), so it has its own version.
+  static const String kycDisclosureVersionBr = '2026-12-22.1';
+
+  /// The disclosure version of the policy for [residence] (alpha-2, any case).
+  static String _disclosureVersionFor(String residence) =>
+      residence.toUpperCase() == 'BR'
+          ? kycDisclosureVersionBr
+          : kycDisclosureVersion;
 
   static const List<String> _activeSessionStatuses = <String>[
     'session_created',
@@ -828,7 +839,7 @@ class MockTransport implements PuenteTransport {
       'policy_version': kycPolicyVersion,
       'residence_country': upper,
       'min_age': 18,
-      'disclosure_version': kycDisclosureVersion,
+      'disclosure_version': _disclosureVersionFor(upper),
       'intended_use_options': <Map<String, dynamic>>[
         {'id': 'family_support', 'manual_review': false},
         {'id': 'personal_expenses', 'manual_review': false},
@@ -951,6 +962,43 @@ class MockTransport implements PuenteTransport {
             _disclosure('aviso_de_privacidad', '/legal/aviso-de-privacidad'),
           ],
         };
+      case 'BR':
+        // No Brazilian path has had its legal review, so every document goes
+        // to a person even after the provider approves.
+        return <String, dynamic>{
+          ...base,
+          'supported': true,
+          'region': 'br',
+          'corridors': <String>['br_br'],
+          'document_options': <Map<String, dynamic>>[
+            for (final type in const <String>[
+              'brazilian_id',
+              'cnh',
+              'brazilian_passport',
+              'crnm',
+            ])
+              {
+                'document_type': type,
+                'issuing_countries': ['BR'],
+                'legal_review_status': 'requires_legal_review',
+                'manual_review_required': true,
+              },
+          ],
+          'identifier_requirements': <Map<String, dynamic>>[
+            {
+              'identifier_type': 'cpf',
+              'requirement': 'required',
+              'reason_key': 'kycWhyCpf',
+              'legal_review_status': 'requires_legal_review',
+            },
+          ],
+          'disclosures': <Map<String, dynamic>>[
+            _disclosure('terms_of_service', '/legal/terms',
+                version: kycDisclosureVersionBr),
+            _disclosure('aviso_de_privacidade', '/legal/aviso-de-privacidade',
+                version: kycDisclosureVersionBr),
+          ],
+        };
       default:
         return <String, dynamic>{
           ...base,
@@ -967,10 +1015,14 @@ class MockTransport implements PuenteTransport {
     }
   }
 
-  static Map<String, dynamic> _disclosure(String id, String url) =>
+  static Map<String, dynamic> _disclosure(
+    String id,
+    String url, {
+    String version = kycDisclosureVersion,
+  }) =>
       <String, dynamic>{
         'id': id,
-        'version': kycDisclosureVersion,
+        'version': version,
         'required': true,
         'url_placeholder': url,
       };
@@ -1066,6 +1118,53 @@ class MockTransport implements PuenteTransport {
           422, 'invalid_request', 'country must be a 2-letter ISO code');
     }
     return _jsonResponse(200, _policyFixture(residence));
+  }
+
+  static final RegExp _cpfPlain = RegExp(r'^\d{11}$');
+  static final RegExp _cpfPrinted = RegExp(r'^\d{3}\.\d{3}\.\d{3}-\d{2}$');
+
+  /// The 11 digits of [raw] if it is a real CPF in one of the two accepted
+  /// shapes, else null. Mirrors the backend: only ASCII spaces around the
+  /// value are dropped, then the value is `ddddddddddd` or `ddd.ddd.ddd-dd`.
+  static String? _cpfDigits(String? raw) {
+    if (raw == null) return null;
+    var start = 0;
+    var end = raw.length;
+    while (start < end && raw.codeUnitAt(start) == 0x20) {
+      start++;
+    }
+    while (end > start && raw.codeUnitAt(end - 1) == 0x20) {
+      end--;
+    }
+    final trimmed = raw.substring(start, end);
+    if (!_cpfPlain.hasMatch(trimmed) && !_cpfPrinted.hasMatch(trimmed)) {
+      return null;
+    }
+    final digits = trimmed.replaceAll(RegExp(r'[.-]'), '');
+    return _isCpf(digits) ? digits : null;
+  }
+
+  /// Mirrors `is_cpf` in the backend: 11 ASCII digits, not all equal, and
+  /// both check digits valid (`sum mod 11`, below 2 gives 0, else `11 - r`).
+  static bool _isCpf(String digits) {
+    if (digits.length != 11) return false;
+    final d = <int>[];
+    for (final unit in digits.codeUnits) {
+      if (unit < 0x30 || unit > 0x39) return false;
+      d.add(unit - 0x30);
+    }
+    // Eleven equal digits pass the arithmetic and are never issued.
+    if (d.every((x) => x == d[0])) return false;
+    int checkDigit(int count) {
+      var sum = 0;
+      for (var i = 0; i < count; i++) {
+        sum += d[i] * (count + 1 - i);
+      }
+      final r = sum % 11;
+      return r < 2 ? 0 : 11 - r;
+    }
+
+    return d[9] == checkDigit(9) && d[10] == checkDigit(10);
   }
 
   PuenteResponse _updateOnboardingProfile(PuenteRequest request) {
@@ -1178,8 +1277,10 @@ class MockTransport implements PuenteTransport {
       final input =
           (body['sensitive_identifier'] as Map).cast<String, dynamic>();
       final type = input['type'] as String?;
-      final value =
-          (input['value'] as String?)?.replaceAll(RegExp(r'[\s-]'), '') ?? '';
+      final raw = input['value'] as String?;
+      final value = type == 'cpf'
+          ? _cpfDigits(raw)
+          : raw?.replaceAll(RegExp(r'[\s-]'), '');
       final requirements =
           (policy?['identifier_requirements'] as List<dynamic>? ??
                   const <dynamic>[])
@@ -1190,7 +1291,7 @@ class MockTransport implements PuenteTransport {
         throw const _MockError(422, 'identifier_not_allowed',
             'this identifier is not collected for your region');
       }
-      if (value.length < 4) {
+      if (value == null || value.length < 4) {
         throw const _MockError(
             422, 'invalid_identifier_value', 'invalid_identifier_value');
       }
@@ -1230,6 +1331,21 @@ class MockTransport implements PuenteTransport {
     }
 
     // All validation passed — apply.
+    final previousResidence = profile['residence_country'] as String?;
+    if (needsPolicy &&
+        residence != null &&
+        previousResidence != null &&
+        residence != previousResidence) {
+      // A new residence means a new policy: the consent was given to another
+      // disclosure set, and a stored corridor or document may not be offered
+      // there. Clear what this request does not replace, so `missing` names it.
+      doc['disclosure_version'] = null;
+      doc['consent_at'] = null;
+      if (body['transfer_corridor'] is! String) {
+        profile.remove('transfer_corridor');
+      }
+      if (document == null) doc['document'] = null;
+    }
     for (final key in const <String>[
       'legal_first_name', 'legal_middle_name', 'legal_last_name',
       'date_of_birth', 'address_line1', 'address_line2', 'address_city',
@@ -1279,22 +1395,30 @@ class MockTransport implements PuenteTransport {
       final policy = _policyFixture(residence);
       final requirements = (policy['identifier_requirements'] as List<dynamic>)
           .cast<Map<String, dynamic>>();
-      final oneOf = requirements
-          .where((r) => r['requirement'] == 'required_one_of')
+      // A policy uses `required` or `required_one_of`, never both: one field
+      // could not satisfy the two (`kyc::policy::identifier_satisfied`).
+      final needed = requirements
+          .where((r) =>
+              r['requirement'] == 'required' ||
+              r['requirement'] == 'required_one_of')
           .map((r) => r['identifier_type'])
           .toList();
       final provided =
           (doc['sensitive_identifier'] as Map<String, dynamic>?)?['type'];
-      if (oneOf.isNotEmpty && !oneOf.contains(provided)) {
+      if (needed.isNotEmpty && !needed.contains(provided)) {
         missing.add('sensitive_identifier');
       }
     }
     return missing;
   }
 
-  bool _consentCurrent(Map<String, dynamic> doc) =>
-      doc['consent_at'] != null &&
-      doc['disclosure_version'] == kycDisclosureVersion;
+  bool _consentCurrent(Map<String, dynamic> doc) {
+    final residence = (doc['profile']
+        as Map<String, dynamic>)['residence_country'] as String?;
+    return residence != null &&
+        doc['consent_at'] != null &&
+        doc['disclosure_version'] == _disclosureVersionFor(residence);
+  }
 
   Map<String, dynamic> _profileView(Map<String, dynamic> doc) {
     final profile = doc['profile'] as Map<String, dynamic>;
@@ -1349,10 +1473,6 @@ class MockTransport implements PuenteTransport {
   PuenteResponse _submitConsents(PuenteRequest request) {
     final body = _decodeBody(request);
     final version = body['disclosure_version'] as String?;
-    if (version != kycDisclosureVersion) {
-      throw const _MockError(409, 'stale_disclosure_version',
-          'refresh the policy and re-present disclosures');
-    }
     final doc = _requireApplicant();
     final residence = (doc['profile']
         as Map<String, dynamic>)['residence_country'] as String?;
@@ -1360,9 +1480,15 @@ class MockTransport implements PuenteTransport {
       throw const _MockError(422, 'residence_country_required',
           'set the profile region before consenting');
     }
+    // The version is the one of the policy for the current residence.
+    final policy = _policyFixture(residence);
+    if (version != policy['disclosure_version']) {
+      throw const _MockError(409, 'stale_disclosure_version',
+          'refresh the policy and re-present disclosures');
+    }
     final accepted = (body['accepted'] as List<dynamic>? ?? const <dynamic>[])
         .cast<String>();
-    final required = (_policyFixture(residence)['disclosures'] as List<dynamic>)
+    final required = (policy['disclosures'] as List<dynamic>)
         .cast<Map<String, dynamic>>()
         .where((d) => d['required'] == true)
         .map((d) => d['id'] as String);
@@ -1537,8 +1663,13 @@ class MockTransport implements PuenteTransport {
     }
 
     // Applicant-level consequence — identical to the backend's
-    // applicant_status_after: policy-flagged paths NEVER auto-approve.
-    final requiresReview = doc['requires_manual_review'] == true;
+    // applicant_status_after: policy-flagged paths NEVER auto-approve. The
+    // verdict also rechecks the applicant as it is now, like the backend's
+    // session transition: a Brazilian applicant, or a profile that is no
+    // longer complete for its current policy, goes to a person.
+    final requiresReview = doc['requires_manual_review'] == true ||
+        (doc['profile'] as Map<String, dynamic>)['region'] == 'br' ||
+        _profileMissing(doc).isNotEmpty;
     String kycStatus;
     var tier = 'none';
     switch (next) {

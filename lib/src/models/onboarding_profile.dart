@@ -57,7 +57,7 @@ class ApplicantCredentials extends Equatable {
 /// A sensitive identifier as the backend exposes it: type + last4 ONLY.
 /// Raw SSN/ITIN/CURP values are never returned by any endpoint.
 class MaskedIdentifier extends Equatable {
-  /// `ssn | itin | curp | rfc | nss`.
+  /// `ssn | itin | curp | cpf | rfc | nss`.
   final String type;
   final String last4;
 

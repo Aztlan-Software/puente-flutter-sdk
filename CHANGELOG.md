@@ -1,5 +1,37 @@
 # Changelog
 
+## Unreleased - Brazil's identity check in the mock
+
+- `MockTransport` answers `residence_country: BR` with a supported policy,
+  mirroring `kyc::policy` 2026-12-22.1: region `br`, corridor `br_br`, four
+  documents (`brazilian_id`, `cnh`, `brazilian_passport`, `crnm`), a required
+  `cpf`, and the `terms_of_service` and `aviso_de_privacidade` disclosures.
+  Every document is `requires_legal_review`, so an approval always goes to
+  manual review.
+- `missing` now names `sensitive_identifier` for a `required` identifier too;
+  the mock only knew `required_one_of`, which is all the US uses.
+- A `cpf` must be a real CPF, as the backend requires: after dropping ASCII
+  spaces around it, the value is 11 digits or `ddd.ddd.ddd-dd`, the digits are
+  not all equal, and both check digits are valid (mod 11). Anything else,
+  including a tab or a separator in another place, gets 422
+  `invalid_identifier_value`. Other identifier types are unchanged.
+- Each region has its own disclosure version: BR reports `2026-12-22.1`
+  (`MockTransport.kycDisclosureVersionBr`) on the policy and on each
+  disclosure; US and MX keep `2026-07-07.1`
+  (`MockTransport.kycDisclosureVersion`). Consent is checked against the
+  version of the policy for the current residence; any other version gets 409
+  `stale_disclosure_version`.
+- A profile update that changes `residence_country` clears the stored
+  consent, and clears the stored corridor and document unless the same
+  request sends new ones. `missing` then names `transfer_corridor` and
+  `document`, and wallet readiness names `consent_required`.
+- A mock `approve` ends in `manual_review` when the applicant's region is
+  `br` or the profile is no longer complete for its current policy, whatever
+  the review flag says. This mirrors the recheck in the backend's session
+  transition.
+- No model changed: the document and identifier types were strings already. A
+  client that treated Brazil as unsupported gets a real policy now.
+
 ## Unreleased - security fixes from the 2026-12 pen test
 
 Behaviour changes an app or server using the SDK can notice:
