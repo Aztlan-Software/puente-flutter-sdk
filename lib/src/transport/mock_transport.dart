@@ -798,15 +798,16 @@ class MockTransport implements PuenteTransport {
   // -------------------------------------------------- onboarding / kyc ----
   //
   // Fixture policy: mirrors the Puente backend DEFAULTS (kyc::policy
-  // POLICY_VERSION 2026-07-07.1) — same error codes, same wire shapes,
+  // POLICY_VERSION 2026-12-22.1) — same error codes, same wire shapes,
   // same state machine. The mock never approves on its own; outcomes are
   // driven exclusively through /kyc/sessions/:id/mock-events, exactly like
   // the VENDOR_MODE=mock backend.
 
   /// Mirrors `kyc::policy::POLICY_VERSION`.
-  static const String kycPolicyVersion = '2026-07-07.1';
+  static const String kycPolicyVersion = '2026-12-22.1';
 
-  /// Mirrors `kyc::policy::DISCLOSURE_VERSION`.
+  /// Mirrors `kyc::policy::DISCLOSURE_VERSION`. Older than the policy: adding
+  /// Brazil changed no text anyone had agreed to.
   static const String kycDisclosureVersion = '2026-07-07.1';
 
   static const List<String> _activeSessionStatuses = <String>[
@@ -949,6 +950,41 @@ class MockTransport implements PuenteTransport {
           'disclosures': <Map<String, dynamic>>[
             _disclosure('terms_of_service', '/legal/terms'),
             _disclosure('aviso_de_privacidad', '/legal/aviso-de-privacidad'),
+          ],
+        };
+      case 'BR':
+        // No Brazilian path has had its legal review, so every document goes
+        // to a person even after the provider approves.
+        return <String, dynamic>{
+          ...base,
+          'supported': true,
+          'region': 'br',
+          'corridors': <String>['br_br'],
+          'document_options': <Map<String, dynamic>>[
+            for (final type in const <String>[
+              'brazilian_id',
+              'cnh',
+              'brazilian_passport',
+              'crnm',
+            ])
+              {
+                'document_type': type,
+                'issuing_countries': ['BR'],
+                'legal_review_status': 'requires_legal_review',
+                'manual_review_required': true,
+              },
+          ],
+          'identifier_requirements': <Map<String, dynamic>>[
+            {
+              'identifier_type': 'cpf',
+              'requirement': 'required',
+              'reason_key': 'kycWhyCpf',
+              'legal_review_status': 'requires_legal_review',
+            },
+          ],
+          'disclosures': <Map<String, dynamic>>[
+            _disclosure('terms_of_service', '/legal/terms'),
+            _disclosure('aviso_de_privacidade', '/legal/aviso-de-privacidade'),
           ],
         };
       default:
@@ -1178,8 +1214,10 @@ class MockTransport implements PuenteTransport {
       final input =
           (body['sensitive_identifier'] as Map).cast<String, dynamic>();
       final type = input['type'] as String?;
+      // A CPF is printed 000.000.000-00.
+      final separators = type == 'cpf' ? RegExp(r'[\s.-]') : RegExp(r'[\s-]');
       final value =
-          (input['value'] as String?)?.replaceAll(RegExp(r'[\s-]'), '') ?? '';
+          (input['value'] as String?)?.replaceAll(separators, '') ?? '';
       final requirements =
           (policy?['identifier_requirements'] as List<dynamic>? ??
                   const <dynamic>[])
@@ -1279,13 +1317,17 @@ class MockTransport implements PuenteTransport {
       final policy = _policyFixture(residence);
       final requirements = (policy['identifier_requirements'] as List<dynamic>)
           .cast<Map<String, dynamic>>();
-      final oneOf = requirements
-          .where((r) => r['requirement'] == 'required_one_of')
+      // A policy uses `required` or `required_one_of`, never both: one field
+      // could not satisfy the two (`kyc::policy::identifier_satisfied`).
+      final needed = requirements
+          .where((r) =>
+              r['requirement'] == 'required' ||
+              r['requirement'] == 'required_one_of')
           .map((r) => r['identifier_type'])
           .toList();
       final provided =
           (doc['sensitive_identifier'] as Map<String, dynamic>?)?['type'];
-      if (oneOf.isNotEmpty && !oneOf.contains(provided)) {
+      if (needed.isNotEmpty && !needed.contains(provided)) {
         missing.add('sensitive_identifier');
       }
     }

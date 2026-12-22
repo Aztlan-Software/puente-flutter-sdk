@@ -3,7 +3,7 @@ import 'package:test/test.dart';
 
 /// End-to-end coverage of the onboarding/KYC/personal-info surface against
 /// the mock transport, which mirrors the Puente backend contract
-/// (kyc::router + policy 2026-07-07.1). Every error code asserted here is
+/// (kyc::router + policy 2026-12-22.1). Every error code asserted here is
 /// pinned to the backend's wire vocabulary.
 void main() {
   late PuenteClient client;
@@ -121,9 +121,32 @@ void main() {
           policy.disclosures.map((d) => d.id), contains('aviso_de_privacidad'));
     });
 
-    test('unsupported country returns a calm unsupported policy', () async {
+    test('BR policy requires a CPF and sends every Brazilian ID to review',
+        () async {
       await newApplicant();
       final policy = await client.onboarding.getPolicy(residenceCountry: 'BR');
+      expect(policy.supported, isTrue);
+      expect(policy.region, 'br');
+      expect(policy.corridors, ['br_br']);
+      expect(policy.documentOptions.map((d) => d.documentType),
+          ['brazilian_id', 'cnh', 'brazilian_passport', 'crnm']);
+      for (final d in policy.documentOptions) {
+        expect(d.issuingCountries, ['BR'], reason: d.documentType);
+        expect(d.legalReviewStatus, LegalReviewStatus.requiresLegalReview,
+            reason: d.documentType);
+        expect(d.manualReviewRequired, isTrue, reason: d.documentType);
+      }
+      final cpf = policy.identifierRequirements.single;
+      expect(cpf.identifierType, 'cpf');
+      expect(cpf.requirement, IdentifierRequirementLevel.required);
+      expect(cpf.reasonKey, 'kycWhyCpf');
+      expect(policy.disclosures.map((d) => d.id),
+          ['terms_of_service', 'aviso_de_privacidade']);
+    });
+
+    test('unsupported country returns a calm unsupported policy', () async {
+      await newApplicant();
+      final policy = await client.onboarding.getPolicy(residenceCountry: 'AR');
       expect(policy.supported, isFalse);
       expect(policy.unsupportedReason, 'region_not_supported');
       expect(policy.documentOptions, isEmpty);
@@ -204,7 +227,7 @@ void main() {
 
     test('unsupported residence is rejected calmly on write', () {
       expect(
-        () => client.onboarding.updateProfile(residenceCountry: 'BR'),
+        () => client.onboarding.updateProfile(residenceCountry: 'AR'),
         throwsA(isA<ValidationException>()
             .having((e) => e.code, 'code', 'region_not_supported')),
       );
@@ -229,6 +252,38 @@ void main() {
       expect(profile.toJson().toString(), isNot(contains('212456789')));
       expect(profile.toJson().toString(), isNot(contains('212-45-6789')));
       expect(profile.kycStatus, KycStatus.inProgress);
+    });
+
+    test('a profile in Brazil is not complete without a CPF', () async {
+      final without = await client.onboarding.updateProfile(
+        legalFirstName: 'Ana',
+        legalLastName: 'Souza',
+        dateOfBirth: '1992-08-03',
+        addressLine1: 'Rua Augusta 100',
+        addressCity: 'São Paulo',
+        addressState: 'SP',
+        addressPostalCode: '01305-000',
+        addressCountry: 'BR',
+        residenceCountry: 'BR',
+        region: 'br',
+        transferCorridor: 'br_br',
+        intendedUse: 'personal_expenses',
+        sourceOfFunds: 'employment',
+        expectedVolumeBand: 'under_500',
+        documentType: 'cnh',
+        documentIssuingCountry: 'BR',
+      );
+      expect(without.missing, ['sensitive_identifier']);
+
+      final profile = await client.onboarding.updateProfile(
+        sensitiveIdentifierType: 'cpf',
+        sensitiveIdentifierValue: '529.982.247-25',
+      );
+      expect(profile.complete, isTrue);
+      expect(profile.sensitiveIdentifier?.type, 'cpf');
+      expect(profile.sensitiveIdentifier?.last4, '4725');
+      expect(profile.toJson().toString(), isNot(contains('52998224725')));
+      expect(profile.requiresManualReview, isTrue);
     });
 
     test('ITIN satisfies the US one-of group', () async {

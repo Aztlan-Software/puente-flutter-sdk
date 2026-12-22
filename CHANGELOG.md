@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased - Brazil's identity check in the mock
+
+- `MockTransport` answers `residence_country: BR` with a supported policy,
+  mirroring `kyc::policy` 2026-12-22.1: region `br`, corridor `br_br`, four
+  documents (`brazilian_id`, `cnh`, `brazilian_passport`, `crnm`), a required
+  `cpf`, and the `terms_of_service` and `aviso_de_privacidade` disclosures.
+  Every document is `requires_legal_review`, so an approval always goes to
+  manual review.
+- `missing` now names `sensitive_identifier` for a `required` identifier too;
+  the mock only knew `required_one_of`, which is all the US uses.
+- No model changed: the document and identifier types were strings already. A
+  client that treated Brazil as unsupported gets a real policy now.
+
 ## Unreleased - security fixes from the 2026-12 pen test
 
 Behaviour changes an app or server using the SDK can notice:
