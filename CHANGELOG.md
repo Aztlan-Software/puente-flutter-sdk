@@ -10,6 +10,25 @@
   manual review.
 - `missing` now names `sensitive_identifier` for a `required` identifier too;
   the mock only knew `required_one_of`, which is all the US uses.
+- A `cpf` must be a real CPF, as the backend requires: after dropping ASCII
+  spaces around it, the value is 11 digits or `ddd.ddd.ddd-dd`, the digits are
+  not all equal, and both check digits are valid (mod 11). Anything else,
+  including a tab or a separator in another place, gets 422
+  `invalid_identifier_value`. Other identifier types are unchanged.
+- Each region has its own disclosure version: BR reports `2026-12-22.1`
+  (`MockTransport.kycDisclosureVersionBr`) on the policy and on each
+  disclosure; US and MX keep `2026-07-07.1`
+  (`MockTransport.kycDisclosureVersion`). Consent is checked against the
+  version of the policy for the current residence; any other version gets 409
+  `stale_disclosure_version`.
+- A profile update that changes `residence_country` clears the stored
+  consent, and clears the stored corridor and document unless the same
+  request sends new ones. `missing` then names `transfer_corridor` and
+  `document`, and wallet readiness names `consent_required`.
+- A mock `approve` ends in `manual_review` when the applicant's region is
+  `br` or the profile is no longer complete for its current policy, whatever
+  the review flag says. This mirrors the recheck in the backend's session
+  transition.
 - No model changed: the document and identifier types were strings already. A
   client that treated Brazil as unsupported gets a real policy now.
 
