@@ -21,7 +21,7 @@ class PuenteException implements Exception {
   /// The `Idempotency-Key` the failed request carried, when it had one.
   ///
   /// **This is the field that makes a money-moving failure recoverable.**
-  /// The SDK generates a key automatically for every unsafe method, so
+  /// The SDK generates a key automatically for every call that takes one, so
   /// before this existed a caller who saw a [TransportException] on
   /// `transfers.create` had no way to retry safely: a second call minted a
   /// *new* key and the server treated it as a second, distinct transfer.
@@ -40,8 +40,9 @@ class PuenteException implements Exception {
   /// }
   /// ```
   ///
-  /// `null` for safe methods (GET) and for failures raised before a request
-  /// was built.
+  /// `null` for safe methods (GET), for failures raised before a request was
+  /// built, and for calls that take no key: a change to a card
+  /// (`CardsResource`), where the way back is to read the card again.
   final String? idempotencyKey;
 
   /// Build a [PuenteException].

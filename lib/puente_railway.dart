@@ -41,6 +41,7 @@ export 'src/models/models.dart';
 
 // Resources.
 export 'src/resources/accounts_resource.dart';
+export 'src/resources/cards_resource.dart';
 export 'src/resources/clabe_resource.dart';
 export 'src/resources/deposits_resource.dart';
 export 'src/resources/kyc_resource.dart';

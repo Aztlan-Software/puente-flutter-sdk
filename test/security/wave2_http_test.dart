@@ -99,6 +99,13 @@ Map<String, Future<Object?> Function()> _idCalls(PuenteClient c, String id) => {
       'deposits.sendMockEvent': () => c.deposits.sendMockEvent(id, 'settle'),
       'kyc.sendMockEvent': () =>
           c.kyc.sendMockEvent(sessionId: id, scenario: 'approve'),
+      'cards.retrieve': () => c.cards.retrieve(id, userId: 'ana'),
+      'cards.freeze': () => c.cards.freeze(id, userId: 'ana'),
+      'cards.unfreeze': () => c.cards.unfreeze(id, userId: 'ana'),
+      'cards.cancel': () => c.cards.cancel(id, userId: 'ana'),
+      'cards.setControl': () => c.cards.setControl(
+          id, PuenteCardControlKind.online,
+          allowed: false, userId: 'ana'),
     };
 
 /// Every read/write call whose response goes through a decoder.
@@ -127,6 +134,15 @@ Map<String, Future<Object?> Function()> _decodingCalls(PuenteClient c) => {
       'onboarding.getProfile': () => c.onboarding.getProfile(),
       'onboarding.getPolicy': () => c.onboarding.getPolicy(),
       'personalInfo.get': () => c.personalInfo.get(),
+      'cards.issue': () => c.cards.issue(userId: 'ana'),
+      'cards.list': () => c.cards.list(userId: 'ana'),
+      'cards.retrieve': () => c.cards.retrieve('c_1', userId: 'ana'),
+      'cards.freeze': () => c.cards.freeze('c_1', userId: 'ana'),
+      'cards.unfreeze': () => c.cards.unfreeze('c_1', userId: 'ana'),
+      'cards.cancel': () => c.cards.cancel('c_1', userId: 'ana'),
+      'cards.setControl': () => c.cards.setControl(
+          'c_1', PuenteCardControlKind.online,
+          allowed: false, userId: 'ana'),
     };
 
 void main() {

@@ -99,6 +99,15 @@ import 'puente_transport.dart';
 ///   `quote_expired`, `quote_required`, `unsupported_asset`,
 ///   `capability_unavailable`, `amount_below_minimum`,
 ///   `amount_above_maximum`, `deposits_disabled`, `illegal_state`).
+/// * Cards (`/cards`, `/cards/:id`, `/cards/:id/{freeze,unfreeze,cancel}`,
+///   `/cards/:id/controls/{international,online,contactless}`):
+///   test cards of the caller, one open card each (`409 card_exists`), with
+///   the codes `card_cancelled`, `not_found` and `user_required`. The same
+///   key answers with the card it made, as it is now. Here the header names
+///   whose card it is and [actingUserId], when set, who is signed in: two
+///   different ones are `403 user_mismatch`. Issuing is immediate; a card
+///   that stays `pending` or in doubt (`changing_to`) is not modelled.
+///   [cardsEnabled] turns them off.
 /// * Idempotency: a `POST`/`PUT` that repeats an `Idempotency-Key` with
 ///   the same method, path and body replays the stored response; the same
 ///   key with a different method, path or body answers
@@ -151,7 +160,8 @@ class MockTransport implements PuenteTransport {
 
   /// The signed-in user this mock acts for, standing in for the user the
   /// ID token belongs to. A request's `X-Puente-User-Id`
-  /// header wins over it. Set it to "sign in" a different user mid-test.
+  /// header wins over it, except on `/cards`, which refuses a header that
+  /// names someone else. Set it to "sign in" a different user mid-test.
   String? actingUserId;
 
   final Map<String, double> _rates;
@@ -169,10 +179,18 @@ class MockTransport implements PuenteTransport {
   final Map<String, List<Map<String, dynamic>>> _depositEvents = {};
   final Map<String, String> _depositAddressByUser = {};
 
+  /// Cards by id, oldest first, and the card each (user, key) made.
+  final Map<String, _MockCard> _cards = {};
+  final Map<(String, String), String> _cardIdByKey = {};
+
   /// Dev toggle for the deposits master flag. Set `false` to make every
   /// deposit endpoint answer `503 deposits_disabled` — mirrors
   /// `DEPOSITS_ENABLED=false` on the backend.
   bool depositsEnabled = true;
+
+  /// Set `false` to make every card route answer `503 cards_unavailable`,
+  /// as a backend with `CARD_ISSUER` off does.
+  bool cardsEnabled = true;
 
   /// The applicant the mock treats as "the authenticated user" — the most
   /// recently created one (single-applicant semantics; see class doc).
@@ -243,9 +261,12 @@ class MockTransport implements PuenteTransport {
     // different request under the same key is 409
     // `idempotency_key_reused`. An app test therefore sees the same
     // refusal it would get from the API when it reuses a key by mistake.
+    // `/cards` keeps its own keys: a replay there is the card as it is now.
     final key = request.idempotencyKey;
     String? fingerprint;
-    if (key != null && (method == 'POST' || method == 'PUT')) {
+    if (key != null &&
+        path != '/cards' &&
+        (method == 'POST' || method == 'PUT')) {
       fingerprint = '$method $path ${request.encodedBody()}';
       final cached = _idempotencyCache[key];
       if (cached != null) {
@@ -396,6 +417,10 @@ class MockTransport implements PuenteTransport {
         path == '/deposits' ||
         path.startsWith('/deposit-sessions')) {
       return _routeDeposits(method, path, request);
+    }
+
+    if (path == '/cards' || path.startsWith('/cards/')) {
+      return _routeCards(method, path, request);
     }
 
     return _jsonResponse(404, {
@@ -2421,6 +2446,114 @@ class MockTransport implements PuenteTransport {
         200, <String, dynamic>{'data': docs.take(limit).toList()});
   }
 
+  // ----------------------------------------------------------------- cards
+  PuenteResponse _routeCards(
+      String method, String path, PuenteRequest request) {
+    final user = _callerOf(request);
+    if (user == null) {
+      throw const _MockError(400, 'user_required', 'name the acting user');
+    }
+    if (actingUserId != null && user != actingUserId) {
+      throw const _MockError(
+          403, 'user_mismatch', 'the signed-in user is someone else');
+    }
+    if (!cardsEnabled) {
+      throw const _MockError(503, 'cards_unavailable', 'cards are off');
+    }
+    if (path == '/cards') {
+      return switch (method) {
+        'POST' => _issueCard(user, request),
+        'GET' => _jsonResponse(200, {
+            'cards': [
+              for (final card in _cards.values.toList().reversed)
+                if (card.userId == user) card.toJson(),
+            ],
+          }),
+        _ => throw _MockError(405, 'method_not_allowed', '$method $path'),
+      };
+    }
+    final match = RegExp(
+      r'^/cards/([^/]+)(?:/(freeze|unfreeze|cancel)|/controls/([^/]+))?$',
+    ).firstMatch(path);
+    final card = _cards[match?.group(1)];
+    if (card == null || card.userId != user) {
+      throw const _MockError(404, 'not_found', 'not found');
+    }
+    final control = match?.group(3);
+    if (control != null) return _setCardControl(card, control, request);
+    final target = switch ((method, match?.group(2))) {
+      ('GET', null) => card.status,
+      ('POST', 'freeze') => 'frozen',
+      ('POST', 'unfreeze') => 'active',
+      ('POST', 'cancel') => 'cancelled',
+      _ => throw _MockError(405, 'method_not_allowed', '$method $path'),
+    };
+    if (target != card.status) {
+      if (card.status == 'cancelled') {
+        throw const _MockError(409, 'card_cancelled', 'the card was cancelled');
+      }
+      card
+        ..status = target
+        ..updatedAt = clock.now();
+    }
+    return _jsonResponse(200, {'card': card.toJson()});
+  }
+
+  PuenteResponse _setCardControl(
+      _MockCard card, String control, PuenteRequest request) {
+    if (request.method.toUpperCase() != 'PUT') {
+      throw _MockError(
+          405, 'method_not_allowed', '${request.method} ${request.path}');
+    }
+    if (!_MockCard.controls.contains(control)) {
+      throw const _MockError(404, 'not_found', 'not found');
+    }
+    final allowed = _decodeBody(request)['allowed'];
+    if (allowed is! bool) {
+      throw const _MockError(
+          422, 'invalid_request', 'allowed must be true or false');
+    }
+    if (card.status == 'cancelled') {
+      throw const _MockError(409, 'card_cancelled', 'the card was cancelled');
+    }
+    final changed =
+        allowed ? card.blocked.remove(control) : card.blocked.add(control);
+    if (changed) card.updatedAt = clock.now();
+    return _jsonResponse(200, {'card': card.toJson()});
+  }
+
+  PuenteResponse _issueCard(String user, PuenteRequest request) {
+    final key = request.idempotencyKey;
+    if (key == null) {
+      throw const _MockError(
+          400, 'idempotency_key_required', 'send an Idempotency-Key');
+    }
+    final kind = _decodeBody(request)['kind'];
+    if (kind != null && kind != 'virtual') {
+      throw const _MockError(422, 'invalid_request', 'kind must be virtual');
+    }
+    final made = _cards[_cardIdByKey[(user, key)]];
+    if (made != null) return _jsonResponse(200, {'card': made.toJson()});
+    for (final card in _cards.values) {
+      if (card.userId == user && card.status != 'cancelled') {
+        return _jsonResponse(409, {
+          'error': 'there is an open card already',
+          'code': 'card_exists',
+          'card_id': card.id,
+        });
+      }
+    }
+    final card = _MockCard(
+      id: _uuid.v4(),
+      userId: user,
+      last4: _random.nextInt(10000).toString().padLeft(4, '0'),
+      createdAt: clock.now(),
+    );
+    _cards[card.id] = card;
+    _cardIdByKey[(user, key)] = card.id;
+    return _jsonResponse(201, {'card': card.toJson()});
+  }
+
   // ------------------------------------------------------------- internals
   PuenteResponse _jsonResponse(int status, Object body) {
     final encoded = jsonEncode(body);
@@ -2470,7 +2603,54 @@ class MockTransport implements PuenteTransport {
     _deposits.clear();
     _depositEvents.clear();
     _depositAddressByUser.clear();
+    _cards.clear();
+    _cardIdByKey.clear();
   }
+}
+
+class _MockCard {
+  _MockCard({
+    required this.id,
+    required this.userId,
+    required this.last4,
+    required this.createdAt,
+  }) : updatedAt = createdAt;
+
+  static const List<String> controls = [
+    'international',
+    'online',
+    'contactless',
+  ];
+
+  final String id;
+  final String userId;
+  final String last4;
+  final DateTime createdAt;
+  DateTime updatedAt;
+  String status = 'active';
+  final Set<String> blocked = {};
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+        'id': id,
+        'kind': 'virtual',
+        'status': status,
+        'changing_to': null,
+        'controls': [
+          if (status != 'cancelled')
+            for (final control in controls)
+              {
+                'control': control,
+                'allowed': !blocked.contains(control),
+                'changing_to': null,
+              },
+        ],
+        'last4': last4,
+        'test': true,
+        'created_at': createdAt.toUtc().toIso8601String(),
+        'updated_at': updatedAt.toUtc().toIso8601String(),
+        'cancelled_at':
+            status == 'cancelled' ? updatedAt.toUtc().toIso8601String() : null,
+      };
 }
 
 class _MockError implements Exception {

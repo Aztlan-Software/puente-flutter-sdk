@@ -117,6 +117,13 @@ void main() {
         'deposits.events': client.deposits.events(bad),
         'deposits.reportSubmission':
             client.deposits.reportSubmission(bad, transactionHash: '0xdead'),
+        'cards.retrieve': client.cards.retrieve(bad, userId: 'ana'),
+        'cards.freeze': client.cards.freeze(bad, userId: 'ana'),
+        'cards.unfreeze': client.cards.unfreeze(bad, userId: 'ana'),
+        'cards.cancel': client.cards.cancel(bad, userId: 'ana'),
+        'cards.setControl': client.cards.setControl(
+            bad, PuenteCardControlKind.online,
+            allowed: false, userId: 'ana'),
       };
       for (final entry in calls.entries) {
         await expectLater(

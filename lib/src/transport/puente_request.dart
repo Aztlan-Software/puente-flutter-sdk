@@ -30,6 +30,15 @@ class PuenteRequest {
   /// money-moving methods if the caller doesn't supply one.
   final String? idempotencyKey;
 
+  /// Whether the transport may send this request again by itself when it
+  /// got no answer, or a 429 or 5xx one.
+  ///
+  /// `false` for a request that must not arrive late: one that undoes a
+  /// protection (letting a frozen card pay again) and has no idempotency
+  /// key, so a second copy could undo a newer request. The caller sees the
+  /// failure at once and decides.
+  final bool autoRetry;
+
   /// Build a [PuenteRequest].
   const PuenteRequest({
     required this.method,
@@ -38,6 +47,7 @@ class PuenteRequest {
     this.headers = const <String, String>{},
     this.body,
     this.idempotencyKey,
+    this.autoRetry = true,
   });
 
   /// Convert the [body] to a JSON string, or empty when `null`.
@@ -51,6 +61,7 @@ class PuenteRequest {
     Map<String, String>? headers,
     Object? body,
     String? idempotencyKey,
+    bool? autoRetry,
   }) =>
       PuenteRequest(
         method: method ?? this.method,
@@ -59,5 +70,6 @@ class PuenteRequest {
         headers: headers ?? this.headers,
         body: body ?? this.body,
         idempotencyKey: idempotencyKey ?? this.idempotencyKey,
+        autoRetry: autoRetry ?? this.autoRetry,
       );
 }
