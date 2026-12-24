@@ -1,5 +1,27 @@
 # Changelog
 
+## Unreleased - cards
+
+- New `client.cards` (`CardsResource`): `issue`, `list`, `retrieve`,
+  `freeze`, `unfreeze` and `cancel` a person's virtual card through
+  `/v1/cards`. The backend issues test cards only (`PuenteCard.isTest`), and
+  answers `cards_unavailable` when it has no card issuer.
+- `cards.setControl` blocks one kind of payment, or allows it again:
+  `international`, `online` or `contactless`. `PuenteCard.controls` lists the
+  ones the card's issuer can block; show no others.
+- `PuenteCard` never holds a card number, a security code or an expiry date.
+  When `changingTo` is set, the card may already be in that state: never show
+  it as frozen because `status` says so. The same goes for a control that is
+  recorded as blocked.
+- `cards.unfreeze`, and `cards.setControl` with `allowed: true`, are sent once
+  and never retried by the SDK: a late copy could undo a newer freeze or
+  block. `PuenteRequest.autoRetry` (default `true`) is the switch.
+- `MockTransport` serves the same routes; `cardsEnabled = false` turns them
+  off. With `actingUserId` set, a card call for another person is refused with
+  `403 user_mismatch`, as the backend does for a user's own token.
+- `HttpTransport` hides the value of `X-Puente-User-Id` from observers: it can
+  be the digits of a phone number.
+
 ## Unreleased - Brazil's identity check in the mock
 
 - `MockTransport` answers `residence_country: BR` with a supported policy,

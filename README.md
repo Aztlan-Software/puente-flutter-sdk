@@ -248,13 +248,20 @@ final b = await puente.transfers.create(
 | `ValidationException`  | HTTP 422 (with `fieldErrors` map)                       |
 | `RateLimitException`   | HTTP 429 (with `retryAfter`)                            |
 | `ApiException`         | Any other non-2xx                                       |
-| `TransportException`   | Request never reached the server (timeout, DNS, TLS)    |
+| `TransportException`   | No answer (timeout, DNS, TLS, dropped connection)       |
 | `WebhookException`     | Signature verification failed                           |
 | `PuenteException`      | Root of the hierarchy — catch this to cover all paths   |
 
-`RetryInterceptor` retries 429 + 5xx with exponential backoff +
+A `TransportException` does not mean that nothing happened: after a timeout
+or a dropped connection the server may have done what was asked. Send the
+same request again with `e.idempotencyKey`, or read the state again when the
+call takes no key.
+
+The transport retries 429 + 5xx and lost answers with exponential backoff +
 jitter, honoring `Retry-After`. Errors thrown after the retry budget
-exhausts are surfaced verbatim — never swallowed.
+exhausts are surfaced verbatim — never swallowed. Two calls are never
+retried: `cards.unfreeze`, and `cards.setControl` with `allowed: true`. They
+carry no key, and a late copy could undo a newer freeze or block.
 
 ## Observability
 

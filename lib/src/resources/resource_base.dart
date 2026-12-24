@@ -23,9 +23,10 @@ import '../transport/puente_transport.dart';
 ///
 /// * Sending the request through the transport.
 /// * Translating non-2xx responses into the typed exception hierarchy.
-/// * Generating idempotency keys for unsafe HTTP methods when the
-///   caller didn't provide one, and echoing the key back on every failure
-///   so an ambiguous outcome stays safely retryable.
+/// * Generating idempotency keys for the calls that take one when the
+///   caller didn't provide it, and echoing the key back on every failure
+///   so an ambiguous outcome stays safely retryable. A change to a card
+///   takes none: see `CardsResource`.
 /// * Validating caller-supplied path identifiers ([pathSegment]) before
 ///   they are interpolated into a URL.
 /// * Decoding response bodies through [decode] / [decodeList] so a wire

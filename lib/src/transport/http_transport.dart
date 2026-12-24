@@ -136,7 +136,8 @@ class HttpTransport implements PuenteTransport {
       final retryable = transportError != null
           ? retriesTransportError(transportError, isWeb: _isWeb)
           : _isRetryableStatus(response?.statusCode);
-      final shouldRetry = attempt <= config.maxRetries && retryable;
+      final shouldRetry =
+          request.autoRetry && attempt <= config.maxRetries && retryable;
       if (!shouldRetry) {
         if (response != null) return response;
         // Out of retries on a transport error — translate now.
@@ -394,6 +395,9 @@ class HttpTransport implements PuenteTransport {
         masked[k] = _maskCredential(v);
       } else if (lower == 'idempotency-key') {
         masked[k] = _maskCorrelator(v);
+      } else if (lower == 'x-puente-user-id') {
+        // It can be the digits of a phone number.
+        masked[k] = '***';
       } else {
         masked[k] = v;
       }

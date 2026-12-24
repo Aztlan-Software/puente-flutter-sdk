@@ -19,6 +19,7 @@ export 'money.dart';
 export 'onboarding_profile.dart';
 export 'personal_info.dart';
 export 'prepared_deposit.dart';
+export 'puente_card.dart';
 export 'quote.dart';
 export 'region_policy.dart';
 export 'receipt_metadata.dart';
