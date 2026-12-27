@@ -8,6 +8,9 @@ import 'package:test/test.dart';
 void main() {
   group('Mock treasury contract', () {
     late PuenteClient client;
+    // The same mock with a $1.00 fee on cross-currency quotes, as the backend
+    // still adds by default: what an app must show correctly.
+    late PuenteClient withFee;
 
     setUp(() {
       client = PuenteClient.mock(
@@ -15,9 +18,22 @@ void main() {
         settlementLatency: Duration.zero,
         networkLatency: Duration.zero,
       );
+      withFee = PuenteClient.withTransport(
+        config: PuenteConfig.mock(),
+        transport: MockTransport(
+          seed: 3,
+          settlementLatency: Duration.zero,
+          networkLatency: Duration.zero,
+          crossBorderFlatFeeUsdMinor: 100,
+        ),
+        ownsTransport: true,
+      );
     });
 
-    tearDown(() => client.close());
+    tearDown(() {
+      client.close();
+      withFee.close();
+    });
 
     test('same-currency quote has zero total fee and zero flat fee', () async {
       final q = await client.quotes.create(
@@ -36,53 +52,89 @@ void main() {
       expect(q.totalCost, const Money.fromMinor(5000, Currency.usd));
     });
 
-    test('cross-currency quote fee equals the flat fee fixture', () async {
-      final q = await client.quotes.create(
-        sourceAmount: const Money.fromMinor(10000, Currency.usd),
-        targetCurrency: Currency.mxn,
-      );
-      expect(
-        q.fee,
-        const Money.fromMinor(
-            MockTransport.crossBorderFlatFeeUsdFixtureMinor, Currency.usd),
-      );
-      expect(q.feeBreakdown, isNotNull);
-      expect(q.feeBreakdown!.flatFee.minorUnits,
-          MockTransport.crossBorderFlatFeeUsdFixtureMinor);
-      expect(q.feeBreakdown!.fxSpreadFee.isZero, isTrue);
-      expect(q.feeBreakdown!.vendorFee.isZero, isTrue);
-      expect(q.feeBreakdown!.totalFee.minorUnits,
-          MockTransport.crossBorderFlatFeeUsdFixtureMinor);
-      expect(q.totalCost, const Money.fromMinor(10100, Currency.usd));
-      expect(q.transferType, 'cross_border');
-      expect(q.currencyLeg, CurrencyLeg.cetes);
-    });
+    // The confirmed price list: $0 and no exchange margin between Pesito
+    // accounts, whatever the pair (Aztlan-Software/Puente issue 111).
+    for (final (Money source, Currency target, int delivered)
+        in <(Money, Currency, int)>[
+      (const Money.fromMinor(10000, Currency.usd), Currency.mxn, 197300),
+      (const Money.fromMinor(10000, Currency.usd), Currency.brl, 57188),
+      (const Money.fromMinor(197300, Currency.mxn), Currency.usd, 10000),
+      (const Money.fromMinor(10000, Currency.brl), Currency.mxn, 34500),
+      (const Money.fromMinor(10000000, Currency.usdc), Currency.mxn, 19730),
+    ]) {
+      test(
+          '${source.currency.code} to ${target.code} costs nothing, and the '
+          'whole amount converts', () async {
+        final q = await client.quotes.create(
+          sourceAmount: source,
+          targetCurrency: target,
+        );
+        expect(q.fee.isZero, isTrue);
+        expect(q.feeBreakdown!.flatFee.isZero, isTrue);
+        expect(q.feeBreakdown!.fxSpreadFee.isZero, isTrue);
+        expect(q.feeBreakdown!.vendorFee.isZero, isTrue);
+        expect(q.feeBreakdown!.totalFee.isZero, isTrue);
+        expect(q.totalCost, source);
+        expect(q.targetAmount, Money.fromMinor(delivered, target));
+        expect(q.transferType, 'cross_border');
+        expect(
+          q.currencyLeg,
+          target == Currency.mxn ? CurrencyLeg.cetes : CurrencyLeg.usdc,
+        );
+      });
+    }
 
-    test(
-        'MXN-source fee is the \$1.00 USD equivalent at the fixture rate, '
-        'never \$1.00 MXN', () async {
-      // Region-change corridor (MXN wallet -> USD): the backend policy is a
-      // \$1.00 USD flat fee. Charged in the source currency at the 19.73
-      // fixture rate that is 1973 centavos (\$19.73 MXN) — a literal 100
-      // MXN minor units would silently reprice the fee to ~US\$0.05.
-      final q = await client.quotes.create(
-        sourceAmount: const Money.fromMinor(100000, Currency.mxn),
-        targetCurrency: Currency.usd,
-      );
-      expect(q.fee, const Money.fromMinor(1973, Currency.mxn));
-      expect(q.feeBreakdown!.flatFee.minorUnits, 1973);
-      expect(q.totalCost, const Money.fromMinor(101973, Currency.mxn));
-    });
+    group('with a fee of one dollar', () {
+      test('it is added on top and itemized', () async {
+        final q = await withFee.quotes.create(
+          sourceAmount: const Money.fromMinor(10000, Currency.usd),
+          targetCurrency: Currency.mxn,
+        );
+        expect(q.fee, const Money.fromMinor(100, Currency.usd));
+        expect(q.feeBreakdown!.flatFee.minorUnits, 100);
+        expect(q.feeBreakdown!.totalFee.minorUnits, 100);
+        expect(q.totalCost, const Money.fromMinor(10100, Currency.usd));
+        expect(q.targetAmount, const Money.fromMinor(197300, Currency.mxn));
+      });
 
-    test('USDC-source fee is \$1.00 USD in 6-decimal minor units', () async {
-      // USDC scales to 6 decimals: \$1.00 = 1_000_000 minor units, not the
-      // raw 100 of the USD fixture constant.
-      final q = await client.quotes.create(
-        sourceAmount: const Money.fromMinor(10000000, Currency.usdc),
-        targetCurrency: Currency.mxn,
-      );
-      expect(q.fee, const Money.fromMinor(1000000, Currency.usdc));
-      expect(q.feeBreakdown!.flatFee.minorUnits, 1000000);
+      test('a payment in one currency still has none', () async {
+        final q = await withFee.quotes.create(
+          sourceAmount: const Money.fromMinor(10000, Currency.mxn),
+          targetCurrency: Currency.mxn,
+        );
+        expect(q.fee.isZero, isTrue);
+      });
+
+      test('from pesos it is the dollar in pesos, never one peso', () async {
+        // At the 19.73 fixture rate: 1973 centavos. A literal 100 would
+        // reprice the fee to about five US cents.
+        final q = await withFee.quotes.create(
+          sourceAmount: const Money.fromMinor(100000, Currency.mxn),
+          targetCurrency: Currency.usd,
+        );
+        expect(q.fee, const Money.fromMinor(1973, Currency.mxn));
+        expect(q.feeBreakdown!.flatFee.minorUnits, 1973);
+        expect(q.totalCost, const Money.fromMinor(101973, Currency.mxn));
+      });
+
+      test('from USDC it has 6 decimals', () async {
+        final q = await withFee.quotes.create(
+          sourceAmount: const Money.fromMinor(10000000, Currency.usdc),
+          targetCurrency: Currency.mxn,
+        );
+        expect(q.fee, const Money.fromMinor(1000000, Currency.usdc));
+        expect(q.feeBreakdown!.flatFee.minorUnits, 1000000);
+      });
+
+      test('from reais it is floored to the centavo', () async {
+        // 19.73 / 3.45 reais per dollar: 5.71.
+        final q = await withFee.quotes.create(
+          sourceAmount: const Money.fromMinor(10000, Currency.brl),
+          targetCurrency: Currency.mxn,
+        );
+        expect(q.fee, const Money.fromMinor(571, Currency.brl));
+        expect(q.totalCost, const Money.fromMinor(10571, Currency.brl));
+      });
     });
 
     group('reais (mock-priced ahead of the backend)', () {
@@ -98,30 +150,25 @@ void main() {
         expect(q.transferType, 'p2p_same_region');
       });
 
-      test('USD to BRL converts at the derived rate for a \$1.00 fee',
-          () async {
+      test('USD to BRL converts at the derived rate', () async {
         // 19.73 / 3.45 reais per dollar: \$100.00 is R\$571.88.
         final q = await client.quotes.create(
           sourceAmount: const Money.fromMinor(10000, Currency.usd),
           targetCurrency: Currency.brl,
         );
         expect(q.targetAmount, const Money.fromMinor(57188, Currency.brl));
-        expect(q.fee, const Money.fromMinor(100, Currency.usd));
-        expect(q.totalCost, const Money.fromMinor(10100, Currency.usd));
+        expect(q.totalCost, const Money.fromMinor(10000, Currency.usd));
         expect(q.transferType, 'cross_border');
         expect(q.currencyLeg, CurrencyLeg.usdc);
       });
 
-      test('BRL to MXN pays 3.45 pesos per real and charges \$1.00 in reais',
-          () async {
+      test('BRL to MXN pays 3.45 pesos per real', () async {
         final q = await client.quotes.create(
           sourceAmount: const Money.fromMinor(10000, Currency.brl),
           targetCurrency: Currency.mxn,
         );
         expect(q.targetAmount, const Money.fromMinor(34500, Currency.mxn));
-        // \$1.00 USD at 19.73 / 3.45 reais per dollar, floored: R\$5.71.
-        expect(q.fee, const Money.fromMinor(571, Currency.brl));
-        expect(q.totalCost, const Money.fromMinor(10571, Currency.brl));
+        expect(q.totalCost, const Money.fromMinor(10000, Currency.brl));
         expect(q.currencyLeg, CurrencyLeg.cetes);
       });
 
@@ -131,15 +178,27 @@ void main() {
           targetCurrency: Currency.brl,
         );
         expect(q.targetAmount, const Money.fromMinor(34782, Currency.brl));
-        expect(q.fee, const Money.fromMinor(1973, Currency.mxn));
       });
     });
 
     group('fee-inclusive (a whole balance changing currency)', () {
+      test('with no fee the whole balance converts', () async {
+        final q = await client.quotes.create(
+          sourceAmount: const Money.fromMinor(1245000, Currency.mxn),
+          targetCurrency: Currency.usd,
+          feeInclusive: true,
+        );
+        expect(q.fee.isZero, isTrue);
+        expect(q.totalCost, const Money.fromMinor(1245000, Currency.mxn));
+        expect(q.sourceAmount, const Money.fromMinor(1245000, Currency.mxn));
+        // 12,450.00 pesos at 19.73: \$631.01, floored.
+        expect(q.targetAmount, const Money.fromMinor(63101, Currency.usd));
+      });
+
       // \$12,450.00 MXN — the Pesito demo seed — moving to dollars.
       test('the requested amount is the total and the fee comes out first',
           () async {
-        final q = await client.quotes.create(
+        final q = await withFee.quotes.create(
           sourceAmount: const Money.fromMinor(1245000, Currency.mxn),
           targetCurrency: Currency.usd,
           feeInclusive: true,
@@ -153,7 +212,7 @@ void main() {
       });
 
       test('into reais the same way', () async {
-        final q = await client.quotes.create(
+        final q = await withFee.quotes.create(
           sourceAmount: const Money.fromMinor(1245000, Currency.mxn),
           targetCurrency: Currency.brl,
           feeInclusive: true,
@@ -164,7 +223,7 @@ void main() {
       });
 
       test('an empty balance pays no fee', () async {
-        final q = await client.quotes.create(
+        final q = await withFee.quotes.create(
           sourceAmount: const Money.fromMinor(0, Currency.mxn),
           targetCurrency: Currency.usd,
           feeInclusive: true,
@@ -176,7 +235,7 @@ void main() {
 
       test('a balance below the fee pays all of itself and converts nothing',
           () async {
-        final q = await client.quotes.create(
+        final q = await withFee.quotes.create(
           sourceAmount: const Money.fromMinor(1000, Currency.mxn),
           targetCurrency: Currency.usd,
           feeInclusive: true,
@@ -204,6 +263,7 @@ void main() {
           seed: 3,
           settlementLatency: Duration.zero,
           networkLatency: Duration.zero,
+          crossBorderFlatFeeUsdMinor: 100,
         )));
         await expectLater(
           quotes.create(
@@ -219,11 +279,11 @@ void main() {
 
     test('transfer created from a quote uses the quote amounts verbatim',
         () async {
-      final q = await client.quotes.create(
+      final q = await withFee.quotes.create(
         sourceAmount: const Money.fromMinor(12345, Currency.usd),
         targetCurrency: Currency.mxn,
       );
-      final t = await client.transfers.create(
+      final t = await withFee.transfers.create(
         quoteId: q.id,
         receiverClabe: '012180012345678901',
         receiverName: 'María García López',
@@ -233,6 +293,7 @@ void main() {
       expect(t.quoteId, q.id);
       expect(t.transferType, 'cross_border');
       expect(t.feeBreakdown, q.feeBreakdown);
+      expect(t.feeBreakdown!.flatFee.minorUnits, 100, reason: 'a real fee');
     });
 
     test('createFromIntent executes a P2P intent with user ids', () async {
@@ -272,11 +333,11 @@ void main() {
 
     test('receipt returns a parseable TransferReceipt after settlement',
         () async {
-      final q = await client.quotes.create(
+      final q = await withFee.quotes.create(
         sourceAmount: const Money.fromMinor(10000, Currency.usd),
         targetCurrency: Currency.mxn,
       );
-      final t = await client.transfers.create(
+      final t = await withFee.transfers.create(
         quoteId: q.id,
         receiverClabe: '012180012345678901',
         receiverName: 'María García López',
@@ -284,7 +345,7 @@ void main() {
       );
       expect(t.status, TransferStatus.settled);
 
-      final r = await client.transfers.receipt(t.id);
+      final r = await withFee.transfers.receipt(t.id);
       expect(r.transactionId, t.id);
       expect(r.status, TransferStatus.settled);
       expect(r.transferType, 'cross_border');
@@ -293,6 +354,7 @@ void main() {
       expect(r.targetAmount, q.targetAmount);
       expect(r.fxRate, '19.73');
       expect(r.feeBreakdown, q.feeBreakdown);
+      expect(r.feeBreakdown!.flatFee.minorUnits, 100, reason: 'a real fee');
       expect(r.vendorCosts, isNotNull);
       expect(r.vendorCosts!.etherfuse.isZero, isTrue);
       expect(r.vendorCosts!.network.isZero, isTrue);
