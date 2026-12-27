@@ -24,20 +24,27 @@ import 'puente_transport.dart';
 /// ## Fixture policy (NOT production truth)
 ///
 /// The mock performs **no financial computation of its own** beyond
-/// emitting fixtures that mirror the backend's default policy:
+/// emitting fixtures that follow the price list confirmed on 2026-12-26
+/// (Aztlan-Software/Puente issue 111): $0 with no exchange margin between
+/// Pesito accounts, and $0 for a standard withdrawal.
+///
+/// **This is ahead of the backend**, which adds US$1.00 to a `cross_border`
+/// quote by default until that issue is done. An app must show the fee the
+/// quote carries.
 ///
 /// * Same-currency quotes → `p2p_same_region`, `fx_rate "1"`, destination
 ///   equals source, and a **zero** total fee (the backend's default
 ///   same-region policy).
-/// * Cross-currency quotes → `cross_border`, a flat fee anchored to
-///   $1.00 USD ([crossBorderFlatFeeUsdFixtureMinor]) charged in minor
-///   units of the source currency at the fixture rate
-///   (fx-spread and vendor fixtures are 0), and a destination amount
-///   converted at the fixed [_fixtureRates] table.
+/// * Cross-currency quotes → `cross_border`, a **zero** total fee, and a
+///   destination amount converted at the fixed [_fixtureRates] table. A
+///   transfer on one is paid out to a CLABE. The backend's `p2p_fx` type
+///   (two accounts in two currencies) is not modelled.
+///   [crossBorderFlatFeeUsdMinor] adds a flat fee, for a test of what an
+///   app shows when a quote carries one.
 /// * Fee-inclusive quotes (`fee_inclusive: true`) → the requested amount
-///   is the total cost: the same fee comes out of it (capped at that
-///   amount, so an empty balance pays none), the remainder converts, and
-///   `source_amount_minor` is that remainder.
+///   is the total cost: a fee, if there is one, comes out of it (capped at
+///   that amount, so an empty balance pays none), the remainder converts,
+///   and `source_amount_minor` is that remainder.
 /// * Transfers always take their amounts and fees **verbatim from the
 ///   stored quote** they reference — the mock never recomputes them.
 ///
@@ -134,7 +141,9 @@ class MockTransport implements PuenteTransport {
     Map<String, double>? exchangeRates,
     this.strictOwnership = false,
     this.actingUserId,
-  })  : _random = math.Random(seed),
+    this.crossBorderFlatFeeUsdMinor = 0,
+  })  : assert(crossBorderFlatFeeUsdMinor >= 0, 'a fee is never negative'),
+        _random = math.Random(seed),
         _uuid = const Uuid(),
         _rates = Map.unmodifiable(exchangeRates ?? _fixtureRates);
 
@@ -229,15 +238,15 @@ class MockTransport implements PuenteTransport {
     'BRL->USDC': 3.45 / 19.73,
   };
 
-  /// Dev fixture: cross-border flat fee, anchored to **$1.00 USD** — the
-  /// backend's default cross-border policy (`100` = one dollar in USD
-  /// minor units). The fee stays *denominated* in the source currency on
-  /// the wire (matching the backend's `fee_breakdown.currency` contract),
-  /// so non-USD-source quotes charge the $1.00-USD equivalent at the
-  /// fixture rate: an MXN-source quote charges ~$19.73 MXN, never
-  /// $1.00 MXN. Mirrors the backend's *default* policy shape only — the
+  /// Flat fee on a cross-currency quote, in US cents. `0`, the confirmed
+  /// price, unless a test asks for one; `100` is what the backend adds by
+  /// default until Aztlan-Software/Puente issue 111 is done.
+  ///
+  /// A fee stays *denominated* in the source currency on the wire (matching
+  /// the backend's `fee_breakdown.currency` contract), at the fixture rate:
+  /// with `100`, a quote from pesos charges $19.73 MXN, never $1.00 MXN. The
   /// real fee ALWAYS comes from the backend quote.
-  static const int crossBorderFlatFeeUsdFixtureMinor = 100;
+  final int crossBorderFlatFeeUsdMinor;
 
   /// How long a mock quote stays valid. Mirrors the backend default.
   static const Duration _quoteTtl = Duration(minutes: 2);
@@ -452,7 +461,7 @@ class MockTransport implements PuenteTransport {
     }
     final tgtCurrency = Currency.fromCode(tgtCode);
 
-    // Fixture policy — mirrors the backend's DEFAULTS, documented above.
+    // Fixture policy: the confirmed prices, documented above.
     // Not production truth: the real backend decides fees, FX, and legs.
     final double? rate;
     final String fxRate;
@@ -539,12 +548,13 @@ class MockTransport implements PuenteTransport {
     return _jsonResponse(200, quote);
   }
 
-  /// [crossBorderFlatFeeUsdFixtureMinor] ($1.00 USD) expressed in [source]
-  /// minor units at the fixture rate, floored the same way destination
-  /// amounts are. Keeps the wire denomination in the source currency while
-  /// anchoring the fee's VALUE to the USD policy.
+  /// [crossBorderFlatFeeUsdMinor] expressed in [source] minor units at the
+  /// fixture rate, floored the same way destination amounts are. Keeps the
+  /// wire denomination in the source currency while anchoring the fee's
+  /// VALUE to US dollars.
   int _usdAnchoredFlatFeeMinor(Currency source) {
-    if (source == Currency.usd) return crossBorderFlatFeeUsdFixtureMinor;
+    if (crossBorderFlatFeeUsdMinor == 0) return 0;
+    if (source == Currency.usd) return crossBorderFlatFeeUsdMinor;
     final rate = _rates['USD->${source.code}'];
     if (rate == null) {
       throw _MockError(
@@ -553,7 +563,7 @@ class MockTransport implements PuenteTransport {
         'mock transport has no USD fixture rate for ${source.code}',
       );
     }
-    return (crossBorderFlatFeeUsdFixtureMinor *
+    return (crossBorderFlatFeeUsdMinor *
             source.scale *
             rate ~/
             Currency.usd.scale)

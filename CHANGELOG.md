@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased - the confirmed prices in the mock
+
+- `MockTransport` now adds no fee to a quote in two currencies
+  (`cross_border`), as it added none in one. It used to add US$1.00, the
+  backend's default. The price list confirmed on 2026-12-26
+  (Aztlan-Software/Puente issue 111) is $0 with no exchange margin between
+  Pesito accounts, and $0 for a standard withdrawal.
+- **Ahead of the backend.** Until issue 111 is done, the live backend still
+  adds US$1.00 to that same quote by default. An app must show the fee the
+  quote carries and never assume there is none.
+- A change of region converts the whole balance, for the same reason.
+- `MockTransport(crossBorderFlatFeeUsdMinor: 100)` brings the fee back, for a
+  test of what an app shows when a quote carries one. It replaces the constant
+  `crossBorderFlatFeeUsdFixtureMinor`.
+- The price of an instant withdrawal is not in the mock: the backend has no
+  standard or instant choice yet, so there is no shape to copy. The mock does
+  not have the backend's `p2p_fx` type either (two accounts in two
+  currencies): its one quote in two currencies is `cross_border`, which pays
+  out to a CLABE.
+
 ## Unreleased - cards
 
 - New `client.cards` (`CardsResource`): `issue`, `list`, `retrieve`,

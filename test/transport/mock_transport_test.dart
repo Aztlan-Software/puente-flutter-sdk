@@ -43,22 +43,19 @@ void main() {
       expect(body['quote_id'], startsWith('qt_'));
       expect(body['source_amount_minor'], 10000);
       expect(body['source_currency'], 'USD');
-      // Fixture rate 19.73, gross conversion — fees are NOT netted into
-      // the destination by the mock (that's backend policy, not SDK math).
+      // Fixture rate 19.73, and the whole amount converts: $0 and no margin.
       expect(body['destination_amount_minor'], 197300);
       expect(body['destination_currency'], 'MXN');
       expect(body['fx_rate'], '19.73');
-      expect(body['total_fee_minor'],
-          MockTransport.crossBorderFlatFeeUsdFixtureMinor);
-      expect(body['total_cost_minor'],
-          10000 + MockTransport.crossBorderFlatFeeUsdFixtureMinor);
+      expect(body['total_fee_minor'], 0);
+      expect(body['total_cost_minor'], 10000);
       expect(body['transfer_type'], 'cross_border');
       expect(body['currency_leg'], 'CETES');
       expect(body['fee_breakdown'], {
-        'flat_fee_minor': 100,
+        'flat_fee_minor': 0,
         'fx_spread_fee_minor': 0,
         'vendor_fee_minor': 0,
-        'total_fee_minor': 100,
+        'total_fee_minor': 0,
         'currency': 'USD',
       });
       // Legacy shape, kept alongside.
@@ -66,7 +63,7 @@ void main() {
       expect(body['source_amount'], {'amount': 10000, 'currency': 'USD'});
       expect(body['target_amount'], {'amount': 197300, 'currency': 'MXN'});
       expect(body['exchange_rate'], 19.73);
-      expect(body['fee'], {'amount': 100, 'currency': 'USD'});
+      expect(body['fee'], {'amount': 0, 'currency': 'USD'});
     });
 
     test('POST /quotes accepts the legacy body shape', () async {
