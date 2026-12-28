@@ -27,6 +27,9 @@
 ///
 /// Another person: `PUENTE_LIVE_USER_ID`. They need US$5.00 or more, and
 /// nobody else may use their balances while the test runs.
+///
+/// `PUENTE_LIVE_WAIT_FOR_EXPIRY=1` also checks the answers after a quote's
+/// expiry. It waits a little over two minutes for that.
 library;
 
 import 'dart:convert';
@@ -73,6 +76,7 @@ void main() {
   final apiKey = _env('PUENTE_LIVE_API_KEY');
   final named = _env('PUENTE_LIVE_USER_ID');
   final me = named.isEmpty ? 'alice' : named;
+  final waitForExpiry = _env('PUENTE_LIVE_WAIT_FOR_EXPIRY').isNotEmpty;
   const dollar = Money.fromMinor(100, Currency.usd);
 
   group('Live backend moves', () {
@@ -86,7 +90,8 @@ void main() {
           apiKey: apiKey,
           environment: PuenteEnvironment.testnet,
           baseUrlOverride: Uri.parse(liveUrl),
-          // One repeat: the lost answer below needs it.
+          // A move is sent once whatever this says: see the lost answer
+          // below.
           maxRetries: 1,
         ),
         innerHttpClient: network,
@@ -178,6 +183,14 @@ void main() {
       network
         ..moveAnswers.clear()
         ..loseNextMove = true;
+      // The SDK does not repeat a move by itself: the caller hears of the
+      // loss, and makes the same call again.
+      await expectLater(
+        client.balances.move(userId: me, quoteId: quote.id),
+        throwsA(isA<TransportException>().having(
+            (e) => e.idempotencyKey, 'idempotencyKey', 'move-${quote.id}')),
+      );
+      expect(network.moveAnswers, [201], reason: 'made, and sent once');
       final moved = await client.balances.move(userId: me, quoteId: quote.id);
       expect(moved.quoteId, quote.id);
       expect(network.moveAnswers, [201, 201],
@@ -237,8 +250,16 @@ void main() {
         me: me,
         other: 'sdk_live_nobody',
         run: 'live-${DateTime.now().microsecondsSinceEpoch}',
+        // A quote is good for two minutes; there is no clock to move here.
+        afterExpiry: waitForExpiry
+            ? <T>(call) async {
+                await Future<void>.delayed(
+                    const Duration(minutes: 2, seconds: 10));
+                return call();
+              }
+            : null,
       );
-    });
+    }, timeout: const Timeout(Duration(minutes: 6)));
 
     test('refusals change nothing', () async {
       final dollars = await held(Currency.usd);
@@ -267,9 +288,10 @@ void main() {
       );
 
       final mine = await price(dollar, Currency.mxn);
+      // Another person's quote is answered as an id that nobody has.
       await expectLater(
         client.balances.move(userId: 'sdk_live_nobody', quoteId: mine.id),
-        refused(422, 'quote_party_mismatch'),
+        refused(404, 'quote_not_found'),
       );
       await expectLater(
         client.transfers.create(

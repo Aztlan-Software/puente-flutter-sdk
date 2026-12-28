@@ -66,9 +66,10 @@ import 'puente_transport.dart';
 ///   backend shape (`quote_id`, `*_minor`, `fx_rate`, `fee_breakdown`, …)
 ///   plus the legacy keys, so old and new parsers both work.
 /// * `POST /transfers` — accepts a `quote_id`, resolves the stored quote
-///   (404 `quote_not_found` when unknown, 409 `quote_expired` when past
-///   `expires_at`, then 422 `quote_purpose_mismatch` for a move's), and
-///   stores a [Transfer]-shaped doc.
+///   (404 `quote_not_found` when unknown, 409 `quote_already_used` at any
+///   age once it has paid, 409 `quote_expired` when past `expires_at`, then
+///   422 `quote_purpose_mismatch` for a move's), and stores a
+///   [Transfer]-shaped doc.
 /// * `GET /transfers/:id` — returns the stored doc. Advances the status
 ///   from `pending` → `processing` → `settled` over [settlementLatency]
 ///   so demos see a real lifecycle.
@@ -80,13 +81,20 @@ import 'puente_transport.dart';
 ///   [creditBalance] and read it with [balanceOf]. **Only moves touch these
 ///   balances**: a transfer on a `p2p_same_region` or `cross_border` quote,
 ///   and a deposit, leave them as they are. The checks of a move come in the
-///   backend's order: who asks, the quote, its kind, its person, already
-///   spent, expired, the limit ([moveLimitMinor]), the money. An answer that
-///   is not 201 is never stored under the key. [refuseNextMoveWith] and
-///   [loseNextMoveAnswer] play the cases an app must survive. Not modelled:
-///   fixing the side that arrives (`destination_amount_minor`), which the
-///   SDK never does, and the deletion of old unspent quotes. A green test
-///   here proves nothing about the backend.
+///   backend's order: who asks, the quote and whose it is, its kind, already
+///   spent, expired, the limit ([moveLimitMinor]), the money. A quote of
+///   another person is `404 quote_not_found`, as an id nobody has, whatever
+///   its kind. The API answers `quote_party_mismatch` to a move only for a
+///   person's own quote priced under another of their ids; the mock does not
+///   play that case.
+///   The mock knows whose a quote is when its request named a person
+///   (`sender_user_id`, the header or [actingUserId]); a quote priced with
+///   no person is taken for the caller's. An answer that is not 201 is never
+///   stored under the key. [refuseNextMoveWith] and [loseNextMoveAnswer]
+///   play the cases an app must survive. Not modelled: fixing the side that
+///   arrives (`destination_amount_minor`), which the SDK never does, and the
+///   deletion of old unspent quotes. A green test here proves nothing about
+///   the backend.
 /// * `GET /transfers` — returns the full list, newest first.
 /// * `POST /transfers/:id/cancel` — flips to `cancelled` unless already
 ///   terminal.
@@ -222,6 +230,10 @@ class MockTransport implements PuenteTransport {
   /// Whose each `balance_move` quote is, and the move it made, by quote id.
   final Map<String, _MockMove> _moves = {};
 
+  /// Whose each quote is, of any kind, by quote id. A quote priced with no
+  /// person named has no entry.
+  final Map<String, String> _quoteOwners = {};
+
   /// Dev toggle for the deposits master flag. Set `false` to make every
   /// deposit endpoint answer `503 deposits_disabled` — mirrors
   /// `DEPOSITS_ENABLED=false` on the backend.
@@ -251,12 +263,30 @@ class MockTransport implements PuenteTransport {
   /// read after "already spent" and "expired": `kyc_required`,
   /// `compliance_review`, `location_required`, `location_limit_exceeded`,
   /// `location_restricted`. `payment_in_progress` and `internal_error` work
-  /// too, and so does every refusal the mock can give by itself. Any other
-  /// word is an [ArgumentError], and so is `quote_already_used`: that is
-  /// never said of money that did not move.
+  /// too, and so does every refusal the mock can give by itself.
+  ///
+  /// **A final answer stays final**, as in the API. After `quote_expired`
+  /// the quote is dead: every later move on it answers `quote_expired`.
+  /// After `quote_not_found` the quote is gone. `quote_purpose_mismatch` and
+  /// `invalid_request` are also facts about the quote, and repeat for it.
+  /// Every other code is given once, and the same call then moves the money.
+  ///
+  /// `in_progress` is not a code: it plays a first request that is still
+  /// running under the same key. The answer is the API's `409` in plain
+  /// text, "A request with this Idempotency-Key is already in progress",
+  /// with no `code`. It is read before everything else, a stored answer
+  /// too, by the next move that has a key and one person.
+  ///
+  /// Any other word is an [ArgumentError], and so are `quote_already_used`
+  /// (that is never said of money that did not move) and
+  /// `quote_party_mismatch` (the mock does not play it: the API sends it only
+  /// for a person's own quote priced under another of their ids, and a quote
+  /// of another person is `quote_not_found`).
   String? get refuseNextMoveWith => _refuseNextMoveWith;
   set refuseNextMoveWith(String? code) {
-    if (code != null && !_moveRefusals.containsKey(code)) {
+    if (code != null &&
+        code != _inProgress &&
+        !_moveRefusals.containsKey(code)) {
       throw ArgumentError.value(
           code, 'refuseNextMoveWith', 'not a refusal of a balance move');
     }
@@ -363,7 +393,6 @@ class MockTransport implements PuenteTransport {
     'invalid_request':
         _MockError.coded(422, 'invalid_request', fields: {'field': 'quote_id'}),
     'quote_purpose_mismatch': _MockError.coded(422, 'quote_purpose_mismatch'),
-    'quote_party_mismatch': _MockError.coded(422, 'quote_party_mismatch'),
     'insufficient_funds': _MockError.coded(422, 'insufficient_funds'),
     'location_required': _MockError.coded(422, 'location_required'),
     'location_limit_exceeded': _MockError.coded(422, 'location_limit_exceeded',
@@ -380,6 +409,18 @@ class MockTransport implements PuenteTransport {
     'location_restricted': _MockError.coded(451, 'location_restricted'),
     'internal_error': _MockError.coded(500, 'internal_error'),
   };
+
+  /// The refusals that are a fact about the quote: once given, they are the
+  /// answer to every later move on it. `quote_not_found` is one too, and
+  /// takes the quote away instead.
+  static const Set<String> _finalRefusals = {
+    'quote_expired',
+    'quote_purpose_mismatch',
+    'invalid_request',
+  };
+
+  /// The word that makes [refuseNextMoveWith] play a request still running.
+  static const String _inProgress = 'in_progress';
 
   /// How long a mock quote stays valid. Mirrors the backend default.
   static const Duration _quoteTtl = Duration(minutes: 2);
@@ -409,6 +450,19 @@ class MockTransport implements PuenteTransport {
     final key = path == '/balance-moves' && request.idempotencyKey != null
         ? '${_headerUsers(request)} ${request.idempotencyKey}'
         : request.idempotencyKey;
+    // A first request still running under this key: the API says so before
+    // it looks at the quote, or at an answer it has stored.
+    if (_refuseNextMoveWith == _inProgress &&
+        method == 'POST' &&
+        path == '/balance-moves' &&
+        request.idempotencyKey != null &&
+        _moveUserOf(request) != null) {
+      _refuseNextMoveWith = null;
+      return _textResponse(
+        409,
+        'A request with this Idempotency-Key is already in progress',
+      );
+    }
     String? fingerprint;
     if (key != null &&
         path != '/cards' &&
@@ -452,6 +506,23 @@ class MockTransport implements PuenteTransport {
         for (final entry in request.headers.entries)
           if (entry.key.toLowerCase() == 'x-puente-user-id') entry.value,
       ];
+
+  /// The person a move is for: the one valid `X-Puente-User-Id` of
+  /// [request], or `null` when it has none, or more than one.
+  static String? _moveUserOf(PuenteRequest request) {
+    final users = _headerUsers(request);
+    return users.length == 1 && _userIdShape.hasMatch(users.single)
+        ? users.single
+        : null;
+  }
+
+  /// An answer in plain text, as the API's key layer gives.
+  static PuenteResponse _textResponse(int status, String text) =>
+      PuenteResponse(
+        statusCode: status,
+        headers: const {'content-type': 'text/plain; charset=utf-8'},
+        body: text,
+      );
 
   /// The caller for [request]: its `X-Puente-User-Id` header, otherwise
   /// [actingUserId].
@@ -668,6 +739,8 @@ class MockTransport implements PuenteTransport {
     final tgt = rate == null
         ? Money.fromMinor(principal.minorUnits, tgtCurrency)
         : _convert(principal, tgtCurrency, rate);
+    // Whose it is: the sender it names, or else the caller.
+    final sender = body['sender_user_id'];
     return _storeQuote(
       principal: principal,
       target: tgt,
@@ -677,6 +750,8 @@ class MockTransport implements PuenteTransport {
       flatFeeMinor: flatFeeMinor,
       toWallet: transferType == 'p2p_same_region',
       id: 'qt_${_uuid.v4().replaceAll('-', '').substring(0, 12)}',
+      owner:
+          sender is String && sender.isNotEmpty ? sender : _callerOf(request),
     );
   }
 
@@ -700,6 +775,7 @@ class MockTransport implements PuenteTransport {
     required String currencyLeg,
     required bool toWallet,
     required String id,
+    String? owner,
     int flatFeeMinor = 0,
   }) {
     // Fixture components: fx-spread and vendor are always 0 in the mock.
@@ -741,6 +817,7 @@ class MockTransport implements PuenteTransport {
       'created_at': now.toUtc().toIso8601String(),
     };
     _quotes[id] = quote;
+    if (owner != null) _quoteOwners[id] = owner;
     return _jsonResponse(200, quote);
   }
 
@@ -834,6 +911,7 @@ class MockTransport implements PuenteTransport {
       currencyLeg: from == Currency.mxn ? 'CETES' : 'USDC',
       toWallet: true,
       id: _uuid.v4(),
+      owner: user,
     );
     _moves[answer.jsonObject['quote_id'] as String] = _MockMove(user, amount);
     return answer;
@@ -858,17 +936,10 @@ class MockTransport implements PuenteTransport {
   /// requests never see each other half done.
   PuenteResponse _createBalanceMove(PuenteRequest request) {
     if (request.idempotencyKey == null) {
-      return const PuenteResponse(
-        statusCode: 400,
-        headers: {'content-type': 'text/plain; charset=utf-8'},
-        body: 'Missing Idempotency-Key',
-      );
+      return _textResponse(400, 'Missing Idempotency-Key');
     }
-    final users = _headerUsers(request);
-    if (users.length != 1 || !_userIdShape.hasMatch(users.single)) {
-      throw _moveRefusals['user_required']!;
-    }
-    final user = users.single;
+    final user = _moveUserOf(request);
+    if (user == null) throw _moveRefusals['user_required']!;
 
     // Facts that never change come first.
     final quoteId = _decodeBody(request)['quote_id'];
@@ -879,9 +950,15 @@ class MockTransport implements PuenteTransport {
           ? _moveRefusals['quote_not_found']!
           : _moveRefusals['invalid_request']!;
     }
+    // Another person's quote is no quote at all, whatever its kind: the
+    // answer does not say that the id exists.
+    final owner = _quoteOwners[quoteId];
+    if (owner != null && owner != user) throw _moveRefusals['quote_not_found']!;
     final move = _moves[quoteId];
     if (move == null) throw _moveRefusals['quote_purpose_mismatch']!;
-    if (move.userId != user) throw _moveRefusals['quote_party_mismatch']!;
+    // A final answer stays final.
+    final ended = move.refusal;
+    if (ended != null) throw _moveRefusals[ended]!;
     // Before "expired": a repeat, days later, must hear that it moved.
     if (move.transferId != null) {
       throw _MockError.coded(409, 'quote_already_used', fields: {
@@ -898,6 +975,14 @@ class MockTransport implements PuenteTransport {
     final asked = _refuseNextMoveWith;
     if (asked != null) {
       _refuseNextMoveWith = null;
+      if (asked == 'quote_not_found') {
+        // Gone, as an old unspent quote is.
+        _quotes.remove(quoteId);
+        _moves.remove(quoteId);
+        _quoteOwners.remove(quoteId);
+      } else if (_finalRefusals.contains(asked)) {
+        move.refusal = asked;
+      }
       throw _moveRefusals[asked]!;
     }
     final amount = move.amount;
@@ -978,22 +1063,24 @@ class MockTransport implements PuenteTransport {
     if (quote == null) {
       throw _MockError(404, 'quote_not_found', 'quote $quoteId not found');
     }
+    // Single-use quotes match the real backend contract (DB-enforced by
+    // the unique index on external_transfers.metadata->>quote_id).
+    // Marking on first consumption; any subsequent transfer against the
+    // same quote_id gets a 409 quote_already_used just like the server.
+    // Before "expired": a quote that has paid says so at any age.
+    if (_consumedQuotes.contains(quoteId)) {
+      throw _MockError(
+          409, 'quote_already_used', 'quote $quoteId was already consumed');
+    }
     final expiresAt = DateTime.parse(quote['expires_at'] as String);
-    if (!clock.now().toUtc().isBefore(expiresAt)) {
+    if (!clock.now().toUtc().isBefore(expiresAt) ||
+        _moves[quoteId]?.refusal == 'quote_expired') {
       throw _MockError(
           409, 'quote_expired', 'quote $quoteId expired at $expiresAt');
     }
     // After "expired" here, and before it in `POST /balance-moves`.
     if (quote['transfer_type'] == 'balance_move') {
       throw _moveRefusals['quote_purpose_mismatch']!;
-    }
-    // Single-use quotes match the real backend contract (DB-enforced by
-    // the unique index on external_transfers.metadata->>quote_id).
-    // Marking on first consumption; any subsequent transfer against the
-    // same quote_id gets a 409 quote_already_used just like the server.
-    if (_consumedQuotes.contains(quoteId)) {
-      throw _MockError(
-          409, 'quote_already_used', 'quote $quoteId was already consumed');
     }
 
     final receiverName = body['receiver_name'] as String?;
@@ -3026,6 +3113,7 @@ class MockTransport implements PuenteTransport {
     _cardIdByKey.clear();
     _balances.clear();
     _moves.clear();
+    _quoteOwners.clear();
   }
 }
 
@@ -3039,6 +3127,10 @@ class _MockMove {
   final Money amount;
   String? transferId;
   DateTime? movedAt;
+
+  /// The final answer this quote was given through
+  /// `MockTransport.refuseNextMoveWith`: the answer to every later move.
+  String? refusal;
 }
 
 class _MockCard {

@@ -111,6 +111,9 @@ class PuenteConfig {
 
   /// Maximum retry attempts on a transport error or `429` / `5xx`
   /// response. `0` disables retries. Defaults to 3.
+  ///
+  /// A few calls are sent once whatever this says: `BalancesResource.move`,
+  /// `CardsResource.unfreeze`, and `CardsResource.setControl` that allows.
   final int maxRetries;
 
   /// Base delay for exponential backoff between retries. Actual delay is

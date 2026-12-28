@@ -6,7 +6,16 @@
 /// * a real one, by `test/integration/moves_live_backend_test.dart`.
 ///
 /// So the mock cannot drift from the API without one of the two going red.
-/// The words and bodies here were taken from a real backend on 2026-12-28.
+/// The words and bodies here were taken from a real backend on 2026-12-28,
+/// but for two changes of the backend's next release, which the live test
+/// has still to confirm: a quote of another person is `quote_not_found`,
+/// and the answers after a quote's expiry.
+///
+/// Not here, because no request can make a real backend give them: the
+/// limits (`limit_reached`) and a request that is still running (the 409 in
+/// plain text). The mock plays them with `moveLimitMinor` and
+/// `refuseNextMoveWith`; `balances_resource_test.dart` holds what the SDK
+/// makes of them.
 library;
 
 import 'package:puente_railway/puente_railway.dart';
@@ -21,13 +30,20 @@ typedef MoveWire = Future<PuenteResponse> Function(
   String? key,
 });
 
+/// Runs [call] at a time when every quote priced before it has ended. The
+/// mock moves its clock; a real backend has to be waited for.
+typedef AfterExpiry = Future<T> Function<T>(Future<T> Function() call);
+
 /// Runs every case as [me], who needs 1 dollar or more, and moves US$1.00 of
 /// theirs to pesos. [other] is somebody else. [run] makes the keys new.
+///
+/// With [afterExpiry], the answers after a quote's expiry are checked too.
 Future<void> checkMoveContract(
   MoveWire wire, {
   required String me,
   required String other,
   required String run,
+  AfterExpiry? afterExpiry,
 }) async {
   var keys = 0;
   final asMe = {'X-Puente-User-Id': me};
@@ -220,13 +236,16 @@ Future<void> checkMoveContract(
       'no person, and no quote');
   same(await move(null), 422, badId, 'no quote');
   same(await move('qt_1'), 422, badId, 'no UUID');
-  same(await move(nobodys), 404, coded('quote_not_found'), 'nobody\'s quote');
-  same(await move(quote, headers: {'X-Puente-User-Id': other}), 422,
-      coded('quote_party_mismatch'), 'another person');
+  final notFound = coded('quote_not_found');
+  final asOther = {'X-Puente-User-Id': other};
+  same(await move(nobodys), 404, notFound, 'nobody\'s quote');
+  // Another person's quote is answered as an id that nobody has, whatever
+  // its kind: the answer does not say that the quote exists.
+  same(await move(quote, headers: asOther), 404, notFound, 'another person');
   same(await move(bank['quote_id']), 422, coded('quote_purpose_mismatch'),
       'the price of a payout');
-  same(await move(bank['quote_id'], headers: {'X-Puente-User-Id': other}), 422,
-      coded('quote_purpose_mismatch'), 'and by another person');
+  same(await move(bank['quote_id'], headers: asOther), 404, notFound,
+      'the price of a payout, by another person');
   final tooMuch =
       await quoteId(own('USD', 'MXN', minor: (before['USD'] ?? 0) + 1));
   final broke = coded('insufficient_funds');
@@ -285,13 +304,14 @@ Future<void> checkMoveContract(
         'code': 'idempotency_key_reused',
       },
       'the same key for another quote');
-  same(await move(quote, headers: {'X-Puente-User-Id': other}), 422,
-      coded('quote_party_mismatch'), 'spent, and another person');
-  expect(await held(), {
+  same(await move(quote, headers: asOther), 404, notFound,
+      'spent, and another person');
+  final after = {
     ...before,
     'USD': before['USD']! - 100,
     'MXN': (before['MXN'] ?? 0) + (priced['destination_amount_minor'] as int),
-  });
+  };
+  expect(await held(), after);
 
   final receipt = await wire('GET', '/transfers/$id/receipt', headers: asMe);
   expect(receipt.statusCode, 200, reason: receipt.body);
@@ -307,4 +327,25 @@ Future<void> checkMoveContract(
     expect(receipt.jsonObject, contains(key));
     expect(receipt.jsonObject[key], value, reason: 'receipt: $key');
   }
+
+  // ---- after the expiry: a final answer stays final
+  if (afterExpiry == null) return;
+  final unspent = await quoteId(own('USD', 'MXN'));
+  await afterExpiry(() async {
+    final expired = coded('quote_expired');
+    same(await move(unspent, key: '$run-late'), 409, expired,
+        'unspent, after its expiry');
+    same(await move(unspent, key: '$run-late'), 409, expired,
+        'and again with the same key');
+    same(await move(unspent), 409, expired, 'and with another key');
+    same(await move(unspent, headers: asOther), 404, notFound,
+        'expired, and another person');
+    // The quote that moved is older still. It never answers "expired".
+    final replayed = await move(quote, key: '$run-made');
+    same(replayed, 201, row, 'spent, the same key, after its expiry');
+    expect(replayed.headers['idempotency-replayed'], 'true');
+    same(await move(quote), 409, spent, 'spent, another key, after its expiry');
+    same(await move(quote), 409, spent, 'and again');
+    expect(await held(), after, reason: 'nothing more moved');
+  });
 }

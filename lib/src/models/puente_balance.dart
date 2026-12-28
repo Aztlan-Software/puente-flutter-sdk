@@ -6,6 +6,9 @@ import 'money.dart';
 /// What a person holds in one currency, as
 /// `GET /v1/users/{user_id}/balances` answers it.
 ///
+/// The amount can be below 0. It is handed over as the server sent it, and
+/// the caller decides how to show it.
+///
 /// It does not carry the person's id.
 class PuenteBalance extends Equatable {
   /// Build a [PuenteBalance].
@@ -18,8 +21,10 @@ class PuenteBalance extends Equatable {
   /// Decode from the JSON shape Puente uses on the wire.
   ///
   /// Throws [FormatException] when a field is missing or is not what it
-  /// should be, and when [decimals] is not the minor unit this SDK knows for
-  /// the currency: the amount would be wrong by a power of ten.
+  /// should be (an amount with a fraction, a number given as a string), and
+  /// when [decimals] is not the minor unit this SDK knows for the currency:
+  /// the amount would be wrong by a power of ten. An amount below 0 is read
+  /// as any other.
   factory PuenteBalance.fromJson(Map<String, dynamic> json) {
     final code = json['currency'];
     final minor = json['available_minor'];
@@ -65,7 +70,8 @@ class PuenteBalance extends Equatable {
   /// The currency code, as the server wrote it.
   final String currencyCode;
 
-  /// What the person can spend, in minor units of the currency.
+  /// What the person can spend, in minor units of the currency. It can be
+  /// below 0.
   final int availableMinor;
 
   /// How many decimal places the server's minor unit has.

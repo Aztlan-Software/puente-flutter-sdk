@@ -89,5 +89,30 @@ void main() {
             reason: '$row');
       }
     });
+
+    test('an amount below 0 is handed over as it came', () {
+      final balance = PuenteBalance.fromJson(_row(minor: -44625));
+      expect(balance.availableMinor, -44625);
+      expect(balance.available, const Money.fromMinor(-44625, Currency.mxn));
+      expect(balance.available!.isNegative, isTrue);
+      expect(balance.isEmpty, isFalse);
+      expect(PuenteBalance.fromJson(_row(minor: -1)).availableMinor, -1);
+      // A currency this build does not know keeps its figure too.
+      final yen =
+          PuenteBalance.fromJson(_row(currency: 'JPY', minor: -1, decimals: 0));
+      expect(yen.availableMinor, -1);
+      expect(yen.available, isNull);
+    });
+
+    test('an amount below 0 is still held to the other rules', () {
+      for (final row in [
+        _row(minor: -446.25),
+        _row(minor: '-44625'),
+        _row(minor: -44625, decimals: 6),
+      ]) {
+        expect(() => PuenteBalance.fromJson(row), throwsFormatException,
+            reason: '$row');
+      }
+    });
   });
 }

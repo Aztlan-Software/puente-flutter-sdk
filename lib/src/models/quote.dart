@@ -121,12 +121,12 @@ class Quote extends Equatable {
     return Quote(
       id: json['quote_id'] as String,
       sourceAmount:
-          Money.fromMinor(json['source_amount_minor'] as int, sourceCurrency),
+          Money.fromMinor(_minor(json, 'source_amount_minor'), sourceCurrency),
       targetAmount: Money.fromMinor(
-          json['destination_amount_minor'] as int, destinationCurrency),
+          _minor(json, 'destination_amount_minor'), destinationCurrency),
       // Display only — the string keeps full precision on the wire.
       exchangeRate: double.tryParse(json['fx_rate'] as String? ?? '') ?? 0,
-      fee: Money.fromMinor(json['total_fee_minor'] as int, sourceCurrency),
+      fee: Money.fromMinor(_minor(json, 'total_fee_minor'), sourceCurrency),
       expiresAt: expiresAt,
       createdAt: json['created_at'] is String
           ? DateTime.parse(json['created_at'] as String).toUtc()
@@ -140,11 +140,30 @@ class Quote extends Equatable {
           : null,
       transferType: json['transfer_type'] as String?,
       totalCost: json['total_cost_minor'] is int
-          ? Money.fromMinor(json['total_cost_minor'] as int, sourceCurrency)
+          ? Money.fromMinor(_minor(json, 'total_cost_minor'), sourceCurrency)
           : null,
       arrival: _arrival(json),
       cancellable: _cancellable(json),
     );
+  }
+
+  /// True when compiled to JavaScript, where an int is a double.
+  static const bool _isWeb = identical(0, 0.0);
+
+  /// Largest integer a double represents exactly: 2^53 - 1.
+  static const int _maxSafeWebInt = 9007199254740991;
+
+  /// The amount under [key], in minor units. On the web a JSON number past
+  /// 2^53 has already lost precision, so it is refused, as `Money.fromJson`
+  /// refuses it in the legacy shape.
+  static int _minor(Map<String, dynamic> json, String key) {
+    final raw = json[key] as int;
+    if (_isWeb && (raw > _maxSafeWebInt || raw < -_maxSafeWebInt)) {
+      throw FormatException(
+        'Quote: "$key" is outside the exactly representable range',
+      );
+    }
+    return raw;
   }
 
   /// Legacy SDK shape (kept so existing fixtures and stored quotes parse).

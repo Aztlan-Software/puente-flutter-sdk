@@ -17,6 +17,7 @@ import '../transport/mock_transport.dart';
 import '../transport/puente_request.dart';
 import '../transport/puente_response.dart';
 import '../transport/puente_transport.dart';
+import '../transport/user_id_text.dart';
 
 /// Shared plumbing every resource (`QuotesResource`, `TransfersResource`,
 /// …) builds on top of. Handles:
@@ -33,6 +34,11 @@ import '../transport/puente_transport.dart';
 /// * Decoding response bodies through [decode] / [decodeList] so a wire
 ///   mismatch surfaces as a typed [DecodeException] instead of a raw
 ///   `FormatException`.
+/// * For a call that sends `X-Puente-User-Id` ([actingAs]): keeping that
+///   id out of the message, the field errors and the request id of an
+///   exception, when the server repeats it there. `ApiException.code` and
+///   `ApiException.body` stay as the server sent them. A call that names a
+///   person in its body or its query is not covered.
 abstract class ResourceBase {
   /// Build a resource against a [PuenteTransport].
   ///
@@ -172,12 +178,18 @@ abstract class ResourceBase {
   /// `ArgumentError` on an unexpected wire shape. Those are not
   /// [PuenteException]s, so callers following the documented
   /// `on PuenteException` contract used to crash on a backend wire change.
+  ///
+  /// With [userId], the id of the person the call acts for, a cause that
+  /// repeats the id is kept as its text, with `***` in place of the id. A
+  /// decode error can quote a value of the body, and the server can put the
+  /// id there.
   @protected
   T decode<T>(
     PuenteResponse response,
     T Function(Map<String, dynamic>) parse, {
     required String target,
     String? idempotencyKey,
+    String? userId,
   }) {
     try {
       return parse(response.jsonObject);
@@ -187,11 +199,19 @@ abstract class ResourceBase {
       throw DecodeException(
         'could not decode a $target from the response body',
         target: target,
-        cause: e,
+        cause: _withoutUserId(e, userId),
         requestId: response.requestId,
         idempotencyKey: idempotencyKey,
       );
     }
+  }
+
+  /// [cause], or its text without [userId] when the text names it.
+  static Object _withoutUserId(Object cause, String? userId) {
+    if (userId == null) return cause;
+    final text = cause.toString();
+    final shown = hideUserId(text, userId);
+    return shown == text ? cause : _CauseText(shown);
   }
 
   /// [decode] for an envelope of the form `{"data": [ … ]}`.
@@ -225,13 +245,45 @@ abstract class ResourceBase {
 
   /// Send [request] and assert a successful response. Translates
   /// non-2xx into typed exceptions before returning.
+  ///
+  /// When [request] acts for a person (it carries `X-Puente-User-Id`), the
+  /// person's id is kept out of the request id of the response, and out of
+  /// the message and the field errors of the exception. The server can
+  /// repeat the id in any of them, and they are what an app writes to its
+  /// log. An id that is only in the body or the query is not looked for.
+  ///
+  /// The code of the exception is never changed, and neither is its body:
+  /// callers branch on the code to learn whether money moved.
   Future<PuenteResponse> request(PuenteRequest request) async {
-    final response = await transport.send(request);
+    final userId = userIdOf(request);
+    final response = _withQuietRequestId(await transport.send(request), userId);
     if (response.isSuccessful) return response;
-    throw _exceptionFor(response, request.idempotencyKey);
+    throw _exceptionFor(response, request.idempotencyKey, userId);
   }
 
-  Exception _exceptionFor(PuenteResponse response, String? idempotencyKey) {
+  /// [response], with a request id that does not name [userId].
+  static PuenteResponse _withQuietRequestId(
+    PuenteResponse response,
+    String? userId,
+  ) {
+    if (userId == null) return response;
+    final id = response.requestId;
+    if (id == null) return response;
+    final shown = hideUserIdInRequestId(id, userId);
+    if (shown == id) return response;
+    // The header is read before the body's `request_id`.
+    return PuenteResponse(
+      statusCode: response.statusCode,
+      headers: {...response.headers, 'x-request-id': shown},
+      body: response.body,
+    );
+  }
+
+  Exception _exceptionFor(
+    PuenteResponse response,
+    String? idempotencyKey,
+    String? userId,
+  ) {
     final body = response.jsonObject;
     // Error bodies come in more than one shape, and a proxy or a future
     // backend may send yet another: `{"error": "code: detail"}`,
@@ -242,10 +294,12 @@ abstract class ResourceBase {
     // hid the server's refusal. Read every field defensively instead.
     final error = body['error'];
     final nested = error is Map ? error : const <Object?, Object?>{};
-    final message = _stringOrNull(body['message']) ??
+    final said = _stringOrNull(body['message']) ??
         _stringOrNull(error) ??
-        _stringOrNull(nested['message']) ??
-        'HTTP ${response.statusCode}';
+        _stringOrNull(nested['message']);
+    // The SDK's own text for a silent answer names nobody: it stays as it is.
+    final message =
+        said == null ? 'HTTP ${response.statusCode}' : hideUserId(said, userId);
     // Backend `error` strings for money-critical rejections are stable
     // token-prefixed identifiers (`quote_expired`, `quote_already_used`,
     // `beneficiary_not_registered: …`, `insufficient_funds`, …). Strip
@@ -255,6 +309,8 @@ abstract class ResourceBase {
     final explicitCode =
         _stringOrNull(body['code']) ?? _stringOrNull(nested['code']);
     final rawCode = explicitCode ?? _stringOrNull(error);
+    // The code is the server's own, always. The caller reads it to learn
+    // whether money moved, so the person's id is never taken out of it.
     final code = rawCode == null
         ? null
         : (rawCode.contains(':')
@@ -290,7 +346,7 @@ abstract class ResourceBase {
         if (raw is Map) {
           raw.forEach((k, v) {
             if (k is String) {
-              fieldErrors[k] = v?.toString() ?? '';
+              fieldErrors[k] = hideUserId(v?.toString() ?? '', userId);
             }
           });
         }
@@ -335,4 +391,14 @@ abstract class ResourceBase {
     if (seconds == null || seconds < 0) return null;
     return Duration(seconds: seconds);
   }
+}
+
+/// What a decode error said, with `***` in place of the person's id.
+class _CauseText {
+  const _CauseText(this.text);
+
+  final String text;
+
+  @override
+  String toString() => text;
 }

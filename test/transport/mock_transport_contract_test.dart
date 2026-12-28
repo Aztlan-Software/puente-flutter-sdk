@@ -452,6 +452,37 @@ void main() {
         );
       });
     });
+
+    test('a quote that has paid says so at any age, never "expired"', () async {
+      final t0 = DateTime.utc(2026, 7, 1, 12);
+      Future<Transfer> pay(Quote quote, String key) => client.transfers.create(
+            quoteId: quote.id,
+            receiverClabe: '012180012345678901',
+            receiverName: 'María García López',
+            idempotencyKey: key,
+          );
+      final used = throwsA(isA<ApiException>()
+          .having((e) => e.statusCode, 'statusCode', 409)
+          .having((e) => e.code, 'code', 'quote_already_used'));
+      late final Quote q;
+      late final Transfer paid;
+      await withClock(Clock.fixed(t0), () async {
+        q = await client.quotes.create(
+          sourceAmount: const Money.fromMinor(10000, Currency.usd),
+          targetCurrency: Currency.mxn,
+        );
+        paid = await pay(q, 'first');
+        await expectLater(pay(q, 'second'), used);
+      });
+      // Long after the two minutes of the quote.
+      for (final later in const [Duration(minutes: 3), Duration(days: 3)]) {
+        await withClock(Clock.fixed(t0.add(later)), () async {
+          await expectLater(pay(q, 'third'), used, reason: '$later');
+          // The key that paid still answers with the payment.
+          expect((await pay(q, 'first')).id, paid.id, reason: '$later');
+        });
+      }
+    });
   });
 }
 

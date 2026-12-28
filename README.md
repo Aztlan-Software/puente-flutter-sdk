@@ -196,9 +196,21 @@ print(moved.status.wire);                  // "settled"
 ```
 
 * An emptied balance is listed at 0; a currency never used is absent. A
-  failed `list` is not "no balances": keep the last known figures.
+  failed `list` is not "no balances": keep the last known figures. An answer
+  that cannot be right (no list, an amount with a fraction, a wrong minor
+  unit, the `user_id` of another person) is a `DecodeException`, never a
+  shorter list.
+* An amount can be below 0. It is handed over as it came (`availableMinor`,
+  and `available` as `Money`): you decide how to show it.
 * The price holds for two minutes and pays for one move. The amount that
   leaves is always the fixed side, so a whole balance moves to exactly 0.
+* The price is the server's: the SDK decides no fee. Show `quote.fee` and
+  `quote.totalCost` as they came, and do not assume that a move costs
+  nothing.
+* `quoteMove` hands over only the price of the move that was asked for:
+  another kind, amount or currency is a `DecodeException`. So is an answer
+  that cannot be a price: nothing that arrives, a fee below 0, a total cost
+  that is absent or below the amount that leaves.
 * **`quotes.create` between two currencies is a bank payout**, with its fee
   (US$1.00 by default). It never prices a move.
 * The backend has rates for a move only with its mock vendors (local and
@@ -218,23 +230,38 @@ connection or a 5xx, make **the same call again**: same quote, same default
 key. That is safe at any age. Never price again while the first move is not
 settled, or the money can move twice.
 
+**The SDK sends a move once.** It never repeats `move` by itself, whatever
+`PuenteConfig.maxRetries` says: not after a lost answer, a 429 or a 5xx. A
+refusal of a repeat would look like the answer to the first request, which
+can still arrive and move the money. So the answer you get is the answer to
+the request you made, and you know which column of the table applies. Make
+the repeat yourself, and after a `RateLimitException` wait for its
+`retryAfter` first (an hour for `limit_reached`). `quoteMove` and `list` are
+repeated as any other call is.
+
 | Answer to `move` | On the first call | After a lost answer |
 |---|---|---|
 | a `Transfer` | it moved | it moved |
 | 409 `quote_already_used` (`body['transfer_id']`) | it moved | it moved |
 | 409 `quote_expired` (`StaleQuoteException`) | it did not | it did not: price again |
-| 404 `quote_not_found` | it did not | it did not: price again |
+| 404 `quote_not_found` (an id that nobody has, or the quote of another person) | it did not | it did not: price again |
 | any other refusal with a `code`: 422 `insufficient_funds`, 429 `limit_reached`, 403 `kyc_required`, 451 `compliance_review`, the location ones | it did not | **not proven yet**: show it, and ask once more when the quote's two minutes are over |
-| 429 `payment_in_progress`, a 409 with no `code`, a 5xx, `TransportException` | not known: ask again | not known: ask again |
+| 429 `payment_in_progress`, a 5xx, `TransportException` | not known: make the same call again | not known: make the same call again |
+| an `ApiException` with no `code`, whatever its status: the 409 in plain text "A request with this Idempotency-Key is already in progress" (the first request is still running), the page of a proxy | not known: make the same call again | not known: make the same call again |
+| `DecodeException`: a 2xx that cannot be read, or that is not a settled move of this quote | not known: make the same call again | not known: make the same call again |
 
 A 401 or 403 on a repeat says nothing about the first call. A 409
-`idempotency_key_reused` is a bug in the caller, on either.
+`idempotency_key_reused` is a bug in the caller, on either. When a
+`DecodeException` stays, read the balances and report its `requestId`.
 
-The SDK itself repeats a lost answer, a 429 and a 5xx
-(`PuenteConfig.maxRetries`) and does not tell you. An app that needs the two
-columns apart, or that must not wait on `limit_reached` (its `Retry-After` is
-an hour, cut to `maxRetryDelay` for each repeat), sets `maxRetries: 0` and
-asks again itself.
+The quote of another person is `quote_not_found`, as an id that nobody has. A
+person's own quote of another kind is 422 `quote_purpose_mismatch`, and a
+person's own quote priced under another of their own ids is 422
+`quote_party_mismatch`: in both, the money did not move.
+
+`move` refuses a quote id that cannot go into a header before it sends
+anything (`InvalidArgumentException`): an empty one, or one with a space, a
+control character, `/`, `\`, `%`, `?`, `#` or a character that is not ASCII.
 
 ## Webhook verification
 
@@ -317,6 +344,7 @@ app. Do not pass another key for the same quote.
 | `RateLimitException`   | HTTP 429 (with `retryAfter`)                            |
 | `ApiException`         | Any other non-2xx                                       |
 | `TransportException`   | No answer (timeout, DNS, TLS, dropped connection)       |
+| `DecodeException`      | A 2xx that cannot be read, or is not what was asked for |
 | `WebhookException`     | Signature verification failed                           |
 | `PuenteException`      | Root of the hierarchy — catch this to cover all paths   |
 
@@ -327,9 +355,11 @@ call takes no key.
 
 The transport retries 429 + 5xx and lost answers with exponential backoff +
 jitter, honoring `Retry-After`. Errors thrown after the retry budget
-exhausts are surfaced verbatim — never swallowed. Two calls are never
-retried: `cards.unfreeze`, and `cards.setControl` with `allowed: true`. They
-carry no key, and a late copy could undo a newer freeze or block.
+exhausts are surfaced verbatim — never swallowed. Three calls are never
+retried. `cards.unfreeze`, and `cards.setControl` with `allowed: true`, carry
+no key, and a late copy could undo a newer freeze or block. `balances.move`
+is sent once so that you always see the first answer: make the same call
+again yourself (see "When the answer to a move is lost").
 
 ## Observability
 
@@ -353,6 +383,22 @@ final puente = PuenteClient(
 before they reach the observer, and so is the user id in a URL
 (`/users/***/balances`, and the `user_id` of a query). Your own idempotency keys are not: put
 no user id in them.
+
+A server, or a proxy, can repeat the id of the person a call acts for. For
+the calls that send `X-Puente-User-Id` (`client.balances` and
+`client.cards`), the SDK writes `***` in its place in the message and the
+field errors of an exception, in the cause of a `DecodeException` of
+`client.balances`, and in a request id, the one an observer sees included
+(`req_<id>` becomes `req_***`).
+
+This has limits. Calls that name a person in the body or the query are not
+covered: `client.deposits`, `client.transfers` and
+`client.onboarding.createApplicant`. The text of their exceptions is the
+server's, as it came. In a message the id is hidden where it stands as a
+whole word: in another letter case, encoded, or inside a longer word it
+stays. `ApiException.code` and `ApiException.body` are never changed, so
+text that a server sends in place of a code stays in `code` (which
+`ApiException.toString()` prints): do not log a body whole.
 
 ## Architecture
 

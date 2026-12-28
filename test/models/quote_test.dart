@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:clock/clock.dart';
 import 'package:puente_railway/puente_railway.dart';
 import 'package:test/test.dart';
@@ -164,6 +166,43 @@ void main() {
         'expires_at': '2026-07-01T00:02:00Z',
       });
       expect(q.exchangeRate, 0);
+    });
+
+    test('an amount past 2^53 is exact, or it is refused', () {
+      // True when compiled to JavaScript, where an int is a double.
+      const intIsDouble = identical(0, 0.0);
+      // As text: JavaScript cannot hold this number in a literal.
+      const big = '9007199254740993';
+      const fields = {
+        'source_amount_minor': '100',
+        'destination_amount_minor': '100',
+        'total_fee_minor': '0',
+        'total_cost_minor': '100',
+      };
+      for (final field in fields.keys) {
+        final amounts = [
+          for (final MapEntry(:key, :value) in fields.entries)
+            '"$key": ${key == field ? big : value}',
+        ].join(', ');
+        final json = (jsonDecode(
+          '{"quote_id": "q_big", "source_currency": "USD", '
+          '"destination_currency": "USD", "fx_rate": "1", '
+          '"expires_at": "2026-07-01T00:02:00Z", $amounts}',
+        ) as Map)
+            .cast<String, dynamic>();
+        if (intIsDouble) {
+          expect(() => Quote.fromJson(json), throwsFormatException,
+              reason: field);
+        } else {
+          final q = Quote.fromJson(json);
+          expect(
+            [q.sourceAmount, q.targetAmount, q.fee, q.totalCost!]
+                .map((amount) => '${amount.minorUnits}'),
+            contains(big),
+            reason: field,
+          );
+        }
+      }
     });
 
     // Suppress unused-import warning when running this file in isolation.

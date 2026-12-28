@@ -1,3 +1,4 @@
+import 'package:clock/clock.dart';
 import 'package:puente_railway/puente_railway.dart';
 import 'package:puente_railway/testing.dart';
 import 'package:test/test.dart';
@@ -27,6 +28,12 @@ void main() {
       me: 'ana',
       other: 'luis',
       run: 'mock',
+      // The mock reads the time from `package:clock`: three minutes on,
+      // every quote priced before has ended.
+      afterExpiry: <T>(call) => withClock(
+        Clock(() => DateTime.now().add(const Duration(minutes: 3))),
+        call,
+      ),
     );
   });
 }

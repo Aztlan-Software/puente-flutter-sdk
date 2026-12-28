@@ -45,15 +45,36 @@ class FeeBreakdown extends Equatable {
   });
 
   /// Decode from the backend's `fee_breakdown` wire shape.
+  ///
+  /// Throws [FormatException] on the web for an amount past 2^53.
   factory FeeBreakdown.fromJson(Map<String, dynamic> json) {
     final currency = Currency.fromCode(json['currency'] as String);
     return FeeBreakdown(
-      flatFee: Money.fromMinor(json['flat_fee_minor'] as int, currency),
+      flatFee: Money.fromMinor(_minor(json, 'flat_fee_minor'), currency),
       fxSpreadFee:
-          Money.fromMinor(json['fx_spread_fee_minor'] as int, currency),
-      vendorFee: Money.fromMinor(json['vendor_fee_minor'] as int, currency),
-      totalFee: Money.fromMinor(json['total_fee_minor'] as int, currency),
+          Money.fromMinor(_minor(json, 'fx_spread_fee_minor'), currency),
+      vendorFee: Money.fromMinor(_minor(json, 'vendor_fee_minor'), currency),
+      totalFee: Money.fromMinor(_minor(json, 'total_fee_minor'), currency),
     );
+  }
+
+  /// True when compiled to JavaScript, where an int is a double.
+  static const bool _isWeb = identical(0, 0.0);
+
+  /// Largest integer a double represents exactly: 2^53 - 1.
+  static const int _maxSafeWebInt = 9007199254740991;
+
+  /// The amount under [key], in minor units. On the web a JSON number past
+  /// 2^53 has already lost precision, so it is refused, as `Quote.fromJson`
+  /// refuses it.
+  static int _minor(Map<String, dynamic> json, String key) {
+    final raw = json[key] as int;
+    if (_isWeb && (raw > _maxSafeWebInt || raw < -_maxSafeWebInt)) {
+      throw FormatException(
+        'FeeBreakdown: "$key" is outside the exactly representable range',
+      );
+    }
+    return raw;
   }
 
   /// Encode back to the wire shape (used when re-serializing quotes and

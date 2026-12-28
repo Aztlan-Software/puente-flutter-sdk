@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:puente_railway/puente_railway.dart';
 import 'package:test/test.dart';
 
@@ -45,6 +47,41 @@ void main() {
         'total_fee_minor': 100,
         'currency': 'USD',
       });
+    });
+
+    test('an amount past 2^53 is exact, or it is refused', () {
+      // True when compiled to JavaScript, where an int is a double.
+      const intIsDouble = identical(0, 0.0);
+      // As text: JavaScript cannot hold this number in a literal.
+      const big = '9007199254740993';
+      const items = [
+        'flat_fee_minor',
+        'fx_spread_fee_minor',
+        'vendor_fee_minor',
+        'total_fee_minor',
+      ];
+      for (final sign in ['', '-']) {
+        for (final item in items) {
+          final amounts = [
+            for (final other in items)
+              '"$other": ${other == item ? '$sign$big' : '0'}',
+          ].join(', ');
+          final json = (jsonDecode('{"currency": "USD", $amounts}') as Map)
+              .cast<String, dynamic>();
+          if (intIsDouble) {
+            expect(() => FeeBreakdown.fromJson(json), throwsFormatException,
+                reason: '$sign$item');
+          } else {
+            final fb = FeeBreakdown.fromJson(json);
+            expect(
+              [fb.flatFee, fb.fxSpreadFee, fb.vendorFee, fb.totalFee]
+                  .map((amount) => '${amount.minorUnits}'),
+              contains('$sign$big'),
+              reason: '$sign$item',
+            );
+          }
+        }
+      }
     });
   });
 }

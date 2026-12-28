@@ -13,6 +13,7 @@ import '../observability/puente_observer.dart';
 import 'puente_request.dart';
 import 'puente_response.dart';
 import 'puente_transport.dart';
+import 'user_id_text.dart';
 
 /// Transport that talks to a real Puente Railway server over HTTPS.
 ///
@@ -31,7 +32,9 @@ import 'puente_transport.dart';
 ///
 /// Handles:
 /// * Exponential backoff with jitter on retryable status codes (429,
-///   500–599) and transport errors.
+///   500–599) and transport errors. A request with `autoRetry: false` is
+///   sent once: a move between balances, and a change that lets a card pay
+///   again.
 /// * `Retry-After` header — server-recommended wait wins when present.
 /// * Distinct [TransportException] (no response) vs [PuenteResponse]
 ///   with a non-2xx status (server answered).
@@ -43,7 +46,8 @@ import 'puente_transport.dart';
 /// * A [TransportException] never names the request's path or query.
 /// * An observer sees `***` in place of a URL's user id (the segment after
 ///   `/users/`, a `user_id` in the query), which can be the digits of a phone
-///   number.
+///   number. The same goes for a request id in which the server repeats the
+///   id of the `X-Puente-User-Id` header.
 ///
 /// Does NOT translate non-2xx into typed exceptions. That's the resource
 /// layer's job; transport just delivers bytes.
@@ -126,11 +130,15 @@ class HttpTransport implements PuenteTransport {
       }
 
       if (response != null) {
+        // A server can repeat the person's id in its request id.
+        final requestId = response.requestId;
         _observer.onResponse(PuenteResponseEvent(
           method: request.method,
           url: observedUrl,
           statusCode: response.statusCode,
-          requestId: response.requestId,
+          requestId: requestId == null
+              ? null
+              : hideUserIdInRequestId(requestId, userIdOf(request)),
           elapsed: clock.now().difference(started),
           attempt: attempt,
         ));

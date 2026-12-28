@@ -37,6 +37,11 @@ class PuenteRequest {
   /// protection (letting a frozen card pay again) and has no idempotency
   /// key, so a second copy could undo a newer request. The caller sees the
   /// failure at once and decides.
+  ///
+  /// Also `false` for a move between a person's balances
+  /// (`BalancesResource.move`): the answer to a repeat can differ from the
+  /// answer to the first request, so the caller must see the first one and
+  /// make the repeat itself.
   final bool autoRetry;
 
   /// Build a [PuenteRequest].
