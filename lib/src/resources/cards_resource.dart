@@ -1,4 +1,3 @@
-import '../exceptions/invalid_argument_exception.dart';
 import '../exceptions/transport_exception.dart';
 import '../models/puente_card.dart';
 import '../transport/puente_request.dart';
@@ -46,7 +45,7 @@ class CardsResource extends ResourceBase {
     final response = await request(PuenteRequest(
       method: 'POST',
       path: '/cards',
-      headers: _actingAs(userId),
+      headers: actingAs(userId),
       body: const <String, dynamic>{'kind': 'virtual'},
       idempotencyKey: key,
     ));
@@ -59,7 +58,7 @@ class CardsResource extends ResourceBase {
     final response = await request(PuenteRequest(
       method: 'GET',
       path: '/cards',
-      headers: _actingAs(userId),
+      headers: actingAs(userId),
     ));
     // Strict on purpose: an answer with no list is an error, not "no card",
     // or an app would offer a new card to a person who has one.
@@ -78,7 +77,7 @@ class CardsResource extends ResourceBase {
       _card(await request(PuenteRequest(
         method: 'GET',
         path: '/cards/${pathSegment(id, 'id')}',
-        headers: _actingAs(userId),
+        headers: actingAs(userId),
       )));
 
   /// Freeze the card: it refuses payments until [unfreeze].
@@ -108,7 +107,7 @@ class CardsResource extends ResourceBase {
       _card(await request(PuenteRequest(
         method: 'PUT',
         path: '/cards/${pathSegment(id, 'id')}/controls/${kind.wire}',
-        headers: _actingAs(userId),
+        headers: actingAs(userId),
         body: <String, dynamic>{'allowed': allowed},
         autoRetry: !allowed,
       )));
@@ -122,7 +121,7 @@ class CardsResource extends ResourceBase {
       _card(await request(PuenteRequest(
         method: 'POST',
         path: '/cards/${pathSegment(id, 'id')}/$action',
-        headers: _actingAs(userId),
+        headers: actingAs(userId),
         autoRetry: autoRetry,
       )));
 
@@ -134,21 +133,4 @@ class CardsResource extends ResourceBase {
         target: 'PuenteCard',
         idempotencyKey: idempotencyKey,
       );
-
-  /// The server's characters and length for a user id, checked before
-  /// anything is sent. One letter or digit at least: `..` names nobody.
-  static final RegExp _userId =
-      RegExp(r'^(?=.*[A-Za-z0-9])[A-Za-z0-9_.-]{1,128}$');
-
-  Map<String, String> _actingAs(String userId) {
-    if (!_userId.hasMatch(userId)) {
-      throw InvalidArgumentException(
-        'must be 1 to 128 letters, digits, "_", "-" or ".", '
-        'with a letter or a digit',
-        parameter: 'userId',
-        value: userId,
-      );
-    }
-    return <String, String>{'X-Puente-User-Id': userId};
-  }
 }

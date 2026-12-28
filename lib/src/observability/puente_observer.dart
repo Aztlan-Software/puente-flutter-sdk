@@ -33,7 +33,8 @@ class _SilentObserver extends PuenteObserver {
 }
 
 /// A request is about to be sent. [headers] is the merged set; sensitive
-/// keys like `Authorization` and `Idempotency-Key` are masked.
+/// keys like `Authorization` and `Idempotency-Key` are masked, and so is a
+/// user id in [url] (its path or its query), here and in the other events.
 class PuenteRequestEvent {
   /// HTTP method.
   final String method;

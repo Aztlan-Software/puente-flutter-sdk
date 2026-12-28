@@ -134,6 +134,12 @@ Map<String, Future<Object?> Function()> _decodingCalls(PuenteClient c) => {
       'onboarding.getProfile': () => c.onboarding.getProfile(),
       'onboarding.getPolicy': () => c.onboarding.getPolicy(),
       'personalInfo.get': () => c.personalInfo.get(),
+      'balances.list': () => c.balances.list(userId: 'ana'),
+      'balances.quoteMove': () => c.balances.quoteMove(
+          userId: 'ana',
+          amount: const Money.fromMinor(100, Currency.usd),
+          into: Currency.mxn),
+      'balances.move': () => c.balances.move(userId: 'ana', quoteId: 'q_1'),
       'cards.issue': () => c.cards.issue(userId: 'ana'),
       'cards.list': () => c.cards.list(userId: 'ana'),
       'cards.retrieve': () => c.cards.retrieve('c_1', userId: 'ana'),

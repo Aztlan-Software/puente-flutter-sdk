@@ -5,6 +5,7 @@ import 'dart:math' as math;
 import 'package:clock/clock.dart';
 import 'package:uuid/uuid.dart';
 
+import '../exceptions/transport_exception.dart';
 import '../models/currency.dart';
 import '../models/money.dart';
 import 'puente_request.dart';
@@ -45,6 +46,14 @@ import 'puente_transport.dart';
 ///   is the total cost: a fee, if there is one, comes out of it (capped at
 ///   that amount, so an empty balance pays none), the remainder converts,
 ///   and `source_amount_minor` is that remainder.
+/// * Quotes with `delivery: "own_balance"` → `balance_move`, always free
+///   (not even [crossBorderFlatFeeUsdMinor] applies), at the same rates,
+///   with what arrives rounded down.
+/// * Quotes that stay between Pesito wallets (`p2p_same_region` and
+///   `balance_move`) carry `arrival: "immediate"` and `cancellable: false`,
+///   and a bank payout `arrival: null` and `cancellable: true`, as the
+///   backend says of them. The mock still walks a P2P transfer through
+///   [settlementLatency]; a move settles at once here too.
 /// * Transfers always take their amounts and fees **verbatim from the
 ///   stored quote** they reference — the mock never recomputes them.
 ///
@@ -58,13 +67,26 @@ import 'puente_transport.dart';
 ///   plus the legacy keys, so old and new parsers both work.
 /// * `POST /transfers` — accepts a `quote_id`, resolves the stored quote
 ///   (404 `quote_not_found` when unknown, 409 `quote_expired` when past
-///   `expires_at`), and stores a [Transfer]-shaped doc.
+///   `expires_at`, then 422 `quote_purpose_mismatch` for a move's), and
+///   stores a [Transfer]-shaped doc.
 /// * `GET /transfers/:id` — returns the stored doc. Advances the status
 ///   from `pending` → `processing` → `settled` over [settlementLatency]
 ///   so demos see a real lifecycle.
 /// * `GET /transfers/:id/receipt` — the settlement receipt (409-shaped
 ///   `receipt_unavailable: …` until settled), with a deterministic cNFT
 ///   fixture.
+/// * `GET /users/:id/balances` and `POST /balance-moves` — what a person
+///   holds, and moves between two of their own balances. Put money in with
+///   [creditBalance] and read it with [balanceOf]. **Only moves touch these
+///   balances**: a transfer on a `p2p_same_region` or `cross_border` quote,
+///   and a deposit, leave them as they are. The checks of a move come in the
+///   backend's order: who asks, the quote, its kind, its person, already
+///   spent, expired, the limit ([moveLimitMinor]), the money. An answer that
+///   is not 201 is never stored under the key. [refuseNextMoveWith] and
+///   [loseNextMoveAnswer] play the cases an app must survive. Not modelled:
+///   fixing the side that arrives (`destination_amount_minor`), which the
+///   SDK never does, and the deletion of old unspent quotes. A green test
+///   here proves nothing about the backend.
 /// * `GET /transfers` — returns the full list, newest first.
 /// * `POST /transfers/:id/cancel` — flips to `cancelled` unless already
 ///   terminal.
@@ -126,7 +148,8 @@ import 'puente_transport.dart';
 ///   API contract a request acts only for the user it is authenticated
 ///   as.
 ///   With [strictOwnership] on, a request that names a user while the
-///   caller is unknown answers `400 user_required` too.
+///   caller is unknown answers `400 user_required` too. `/balance-moves`
+///   needs the header itself, once, whatever [actingUserId] says.
 ///
 /// What's NOT modelled (and would mean the demo isn't testing the real
 /// thing): rate limits, network jitter, server-side validation beyond
@@ -169,8 +192,9 @@ class MockTransport implements PuenteTransport {
 
   /// The signed-in user this mock acts for, standing in for the user the
   /// ID token belongs to. A request's `X-Puente-User-Id`
-  /// header wins over it, except on `/cards`, which refuses a header that
-  /// names someone else. Set it to "sign in" a different user mid-test.
+  /// header wins over it, except on `/cards` and for a person's balances and
+  /// moves, which refuse a header that names someone else. Set it to "sign
+  /// in" a different user mid-test.
   String? actingUserId;
 
   final Map<String, double> _rates;
@@ -192,6 +216,12 @@ class MockTransport implements PuenteTransport {
   final Map<String, _MockCard> _cards = {};
   final Map<(String, String), String> _cardIdByKey = {};
 
+  /// What each person holds. Only [creditBalance] and moves change it.
+  final Map<String, Map<Currency, int>> _balances = {};
+
+  /// Whose each `balance_move` quote is, and the move it made, by quote id.
+  final Map<String, _MockMove> _moves = {};
+
   /// Dev toggle for the deposits master flag. Set `false` to make every
   /// deposit endpoint answer `503 deposits_disabled` — mirrors
   /// `DEPOSITS_ENABLED=false` on the backend.
@@ -200,6 +230,58 @@ class MockTransport implements PuenteTransport {
   /// Set `false` to make every card route answer `503 cards_unavailable`,
   /// as a backend with `CARD_ISSUER` off does.
   bool cardsEnabled = true;
+
+  /// The most a person can move out of one currency in 24 hours, in minor
+  /// units of that currency; `null` for no limit. One figure for every
+  /// currency: the backend has one for each, and a 30-day one as well.
+  int? moveLimitMinor;
+
+  /// Set `true` to lose the answer to the next move that is made, or
+  /// replayed: the money moves, the answer is kept under the key, and the
+  /// caller gets a [TransportException]. Goes back to `false` by itself. A
+  /// refused move leaves it on.
+  bool loseNextMoveAnswer = false;
+
+  String? _refuseNextMoveWith;
+
+  /// Refuse the next move with this code and change nothing, although it
+  /// would have been made. Goes back to `null` by itself.
+  ///
+  /// It takes the place of the checks this mock has no data for, so it is
+  /// read after "already spent" and "expired": `kyc_required`,
+  /// `compliance_review`, `location_required`, `location_limit_exceeded`,
+  /// `location_restricted`. `payment_in_progress` and `internal_error` work
+  /// too, and so does every refusal the mock can give by itself. Any other
+  /// word is an [ArgumentError], and so is `quote_already_used`: that is
+  /// never said of money that did not move.
+  String? get refuseNextMoveWith => _refuseNextMoveWith;
+  set refuseNextMoveWith(String? code) {
+    if (code != null && !_moveRefusals.containsKey(code)) {
+      throw ArgumentError.value(
+          code, 'refuseNextMoveWith', 'not a refusal of a balance move');
+    }
+    _refuseNextMoveWith = code;
+  }
+
+  /// Put money in a person's balance, as a deposit would. Zero makes the
+  /// row of an emptied balance.
+  void creditBalance(String userId, Money amount) {
+    if (amount.isNegative) {
+      throw ArgumentError.value(amount, 'amount', 'must not be negative');
+    }
+    if (!_walletCurrencies.contains(amount.currency)) {
+      throw ArgumentError.value(
+          amount.currency.code, 'amount', 'no wallet holds this currency');
+    }
+    final held = _balances[userId]?[amount.currency] ?? 0;
+    final after = Money.fromMinor(held, amount.currency) + amount;
+    (_balances[userId] ??= {})[amount.currency] = after.minorUnits;
+  }
+
+  /// What a person holds in [currency], in minor units; `null` when they
+  /// never had any.
+  int? balanceOf(String userId, Currency currency) =>
+      _balances[userId]?[currency];
 
   /// The applicant the mock treats as "the authenticated user" — the most
   /// recently created one (single-applicant semantics; see class doc).
@@ -248,6 +330,57 @@ class MockTransport implements PuenteTransport {
   /// real fee ALWAYS comes from the backend quote.
   final int crossBorderFlatFeeUsdMinor;
 
+  /// The currencies a balance can be in, in the order the backend lists
+  /// them.
+  static const List<Currency> _walletCurrencies = [
+    Currency.usd,
+    Currency.usdc,
+    Currency.mxn,
+    Currency.brl,
+  ];
+
+  /// The currencies a move can leave or reach.
+  static const Set<Currency> _moveCurrencies = {
+    Currency.usd,
+    Currency.mxn,
+    Currency.brl,
+  };
+
+  /// Every refusal of `POST /balance-moves`, by its code, but for
+  /// `quote_already_used`, which names the transfer that was made.
+  static const Map<String, _MockError> _moveRefusals = {
+    // As the API words the four about who is asking: two in a sentence, one
+    // with no `code` at all.
+    'user_required': _MockError.coded(400, 'user_required',
+        says: 'exactly one valid X-Puente-User-Id header is required'),
+    'authentication_required': _MockError.coded(401, 'authentication_required',
+        says: 'a valid merchant key is required'),
+    'user_mismatch': _MockError.coded(403, 'user_mismatch'),
+    'missing scope': _MockError.bare(403, 'missing scope: transfers:write'),
+    'kyc_required': _MockError.coded(403, 'kyc_required'),
+    'quote_not_found': _MockError.coded(404, 'quote_not_found'),
+    'quote_expired': _MockError.coded(409, 'quote_expired'),
+    'invalid_request':
+        _MockError.coded(422, 'invalid_request', fields: {'field': 'quote_id'}),
+    'quote_purpose_mismatch': _MockError.coded(422, 'quote_purpose_mismatch'),
+    'quote_party_mismatch': _MockError.coded(422, 'quote_party_mismatch'),
+    'insufficient_funds': _MockError.coded(422, 'insufficient_funds'),
+    'location_required': _MockError.coded(422, 'location_required'),
+    'location_limit_exceeded': _MockError.coded(422, 'location_limit_exceeded',
+        fields: {'limit_minor': 100000, 'currency': 'USD'}),
+    'limit_reached': _MockError.coded(429, 'limit_reached',
+        fields: {
+          'limit': 'balance_move_max_per_user_day',
+          'retry_after_seconds': 3600,
+        },
+        retryAfterSeconds: 3600),
+    'payment_in_progress':
+        _MockError.coded(429, 'payment_in_progress', retryAfterSeconds: 1),
+    'compliance_review': _MockError.coded(451, 'compliance_review'),
+    'location_restricted': _MockError.coded(451, 'location_restricted'),
+    'internal_error': _MockError.coded(500, 'internal_error'),
+  };
+
   /// How long a mock quote stays valid. Mirrors the backend default.
   static const Duration _quoteTtl = Duration(minutes: 2);
 
@@ -271,7 +404,11 @@ class MockTransport implements PuenteTransport {
     // `idempotency_key_reused`. An app test therefore sees the same
     // refusal it would get from the API when it reuses a key by mistake.
     // `/cards` keeps its own keys: a replay there is the card as it is now.
-    final key = request.idempotencyKey;
+    // The body of a move does not name the person, so their id is part of
+    // the key, as it is in the API.
+    final key = path == '/balance-moves' && request.idempotencyKey != null
+        ? '${_headerUsers(request)} ${request.idempotencyKey}'
+        : request.idempotencyKey;
     String? fingerprint;
     if (key != null &&
         path != '/cards' &&
@@ -281,12 +418,19 @@ class MockTransport implements PuenteTransport {
       if (cached != null) {
         if (cached.fingerprint != fingerprint) {
           return _jsonResponse(409, <String, dynamic>{
-            'error': 'idempotency_key_reused',
-            'message': 'this idempotency key was already used for a '
-                'different request',
+            'error': 'this idempotency key was used for another request',
+            'code': 'idempotency_key_reused',
           });
         }
-        return cached.response;
+        _maybeLoseMoveAnswer(request, cached.response);
+        return PuenteResponse(
+          statusCode: cached.response.statusCode,
+          headers: {
+            ...cached.response.headers,
+            'idempotency-replayed': 'true',
+          },
+          body: cached.response.body,
+        );
       }
     }
 
@@ -296,23 +440,23 @@ class MockTransport implements PuenteTransport {
         _idempotencyCache[key] =
             _CachedResponse(response, clock.now(), fingerprint);
       }
+      _maybeLoseMoveAnswer(request, response);
       return response;
     } on _MockError catch (e) {
-      return _jsonResponse(e.statusCode, {
-        'error': e.code,
-        'message': e.message,
-      });
+      return _jsonResponse(e.statusCode, e.toJson(), headers: e.headers);
     }
   }
 
-  /// The caller for [request]: its `X-Puente-User-Id` header (any case),
-  /// otherwise [actingUserId].
-  String? _callerOf(PuenteRequest request) {
-    for (final entry in request.headers.entries) {
-      if (entry.key.toLowerCase() == 'x-puente-user-id') return entry.value;
-    }
-    return actingUserId;
-  }
+  /// Every `X-Puente-User-Id` of [request] (any case).
+  static List<String> _headerUsers(PuenteRequest request) => [
+        for (final entry in request.headers.entries)
+          if (entry.key.toLowerCase() == 'x-puente-user-id') entry.value,
+      ];
+
+  /// The caller for [request]: its `X-Puente-User-Id` header, otherwise
+  /// [actingUserId].
+  String? _callerOf(PuenteRequest request) =>
+      _headerUsers(request).firstOrNull ?? actingUserId;
 
   /// Refuse a request that names a user other than the caller.
   PuenteResponse? _checkActingUser(PuenteRequest request) {
@@ -321,11 +465,22 @@ class MockTransport implements PuenteTransport {
     if (body is Map) {
       for (final field in const ['sender_user_id', 'user_id']) {
         final v = body[field];
-        if (v is String) named.add(v);
+        // An empty id names nobody, as in the API.
+        if (v is String && v.isNotEmpty) named.add(v);
       }
     }
     final queryUser = request.query['user_id'];
     if (queryUser != null) named.add(queryUser);
+    final pathUser = _balancesPath.firstMatch(request.path)?.group(1);
+    if (pathUser != null) named.add(pathUser);
+    // For a person's own balances the header is held to who is signed in.
+    final signedIn = actingUserId;
+    if (signedIn != null &&
+        (pathUser != null ||
+            request.path == '/balance-moves' ||
+            (body is Map && body['delivery'] == 'own_balance'))) {
+      named.add(signedIn);
+    }
     if (named.isEmpty) return null;
 
     final caller = _callerOf(request);
@@ -337,13 +492,12 @@ class MockTransport implements PuenteTransport {
       });
     }
     if (named.any((u) => u != caller)) {
-      return _jsonResponse(403, <String, dynamic>{
-        'error': 'user_mismatch',
-        'message': 'the request names a user other than the caller',
-      });
+      return _jsonResponse(403, _moveRefusals['user_mismatch']!.toJson());
     }
     return null;
   }
+
+  static final RegExp _balancesPath = RegExp(r'^/users/([^/]+)/balances$');
 
   Future<PuenteResponse> _route(
       String method, String path, PuenteRequest request) async {
@@ -369,6 +523,15 @@ class MockTransport implements PuenteTransport {
     final cancelMatch = RegExp(r'^/transfers/([^/]+)/cancel$').firstMatch(path);
     if (cancelMatch != null && method == 'POST') {
       return _cancelTransfer(cancelMatch.group(1)!);
+    }
+
+    // /users/:id/balances + /balance-moves
+    final balancesUser = _balancesPath.firstMatch(path)?.group(1);
+    if (balancesUser != null && method == 'GET') {
+      return _listBalances(balancesUser);
+    }
+    if (method == 'POST' && path == '/balance-moves') {
+      return _createBalanceMove(request);
     }
 
     // /accounts
@@ -441,6 +604,7 @@ class MockTransport implements PuenteTransport {
   // ---------------------------------------------------------------- quotes
   PuenteResponse _createQuote(PuenteRequest request) {
     final body = _decodeBody(request);
+    if (body['delivery'] == 'own_balance') return _createMoveQuote(body);
 
     // Prefer the current backend keys; fall back to the legacy SDK shape.
     final Money src;
@@ -497,32 +661,59 @@ class MockTransport implements PuenteTransport {
     final flatFeeMinor = feeInclusive
         ? math.min(policyFlatFeeMinor, src.minorUnits)
         : policyFlatFeeMinor;
+    // The principal is what converts; total cost is always principal + fee.
+    final principal = feeInclusive
+        ? Money.fromMinor(src.minorUnits - flatFeeMinor, src.currency)
+        : src;
+    final tgt = rate == null
+        ? Money.fromMinor(principal.minorUnits, tgtCurrency)
+        : _convert(principal, tgtCurrency, rate);
+    return _storeQuote(
+      principal: principal,
+      target: tgt,
+      fxRate: fxRate,
+      transferType: transferType,
+      currencyLeg: currencyLeg,
+      flatFeeMinor: flatFeeMinor,
+      toWallet: transferType == 'p2p_same_region',
+      id: 'qt_${_uuid.v4().replaceAll('-', '').substring(0, 12)}',
+    );
+  }
+
+  /// [amount] in [into] at a fixture rate, rounded down.
+  static Money _convert(Money amount, Currency into, double rate) =>
+      Money.fromMinor(
+        (amount.minorUnits * into.scale * rate ~/ amount.currency.scale)
+            .toInt(),
+        into,
+      );
+
+  /// Keep a quote and answer with it. [toWallet]: the money stays between
+  /// Pesito wallets, so it arrives at once and nothing can call it back. A
+  /// bank payout has no arrival time to promise, and can be cancelled while it
+  /// is `pending`.
+  PuenteResponse _storeQuote({
+    required Money principal,
+    required Money target,
+    required String fxRate,
+    required String transferType,
+    required String currencyLeg,
+    required bool toWallet,
+    required String id,
+    int flatFeeMinor = 0,
+  }) {
     // Fixture components: fx-spread and vendor are always 0 in the mock.
     const fxSpreadFeeMinor = 0;
     const vendorFeeMinor = 0;
     final totalFeeMinor = flatFeeMinor + fxSpreadFeeMinor + vendorFeeMinor;
-    // The principal is what converts; total cost is always principal + fee.
-    final principal = feeInclusive
-        ? Money.fromMinor(src.minorUnits - totalFeeMinor, src.currency)
-        : src;
-    final int destinationMinor = rate == null
-        ? principal.minorUnits
-        : (principal.minorUnits *
-                tgtCurrency.scale *
-                rate ~/
-                src.currency.scale)
-            .toInt();
-
-    final id = 'qt_${_uuid.v4().replaceAll('-', '').substring(0, 12)}';
     final now = clock.now();
-    final tgt = Money.fromMinor(destinationMinor, tgtCurrency);
     final quote = <String, dynamic>{
       // Current backend shape (POST /v1/quotes response).
       'quote_id': id,
       'source_amount_minor': principal.minorUnits,
-      'source_currency': src.currency.code,
-      'destination_amount_minor': destinationMinor,
-      'destination_currency': tgtCurrency.code,
+      'source_currency': principal.currency.code,
+      'destination_amount_minor': target.minorUnits,
+      'destination_currency': target.currency.code,
       'fx_rate': fxRate,
       'total_fee_minor': totalFeeMinor,
       'total_cost_minor': principal.minorUnits + totalFeeMinor,
@@ -534,14 +725,19 @@ class MockTransport implements PuenteTransport {
         'fx_spread_fee_minor': fxSpreadFeeMinor,
         'vendor_fee_minor': vendorFeeMinor,
         'total_fee_minor': totalFeeMinor,
-        'currency': src.currency.code,
+        'currency': principal.currency.code,
       },
+      'amount_basis': 'source',
+      'kitty_id': null,
+      'payment_request_id': null,
+      'arrival': toWallet ? 'immediate' : null,
+      'cancellable': !toWallet,
       // Legacy shape, kept alongside so older parsers keep working.
       'id': id,
       'source_amount': principal.toJson(),
-      'target_amount': tgt.toJson(),
+      'target_amount': target.toJson(),
       'exchange_rate': double.parse(fxRate),
-      'fee': Money.fromMinor(totalFeeMinor, src.currency).toJson(),
+      'fee': Money.fromMinor(totalFeeMinor, principal.currency).toJson(),
       'created_at': now.toUtc().toIso8601String(),
     };
     _quotes[id] = quote;
@@ -570,6 +766,204 @@ class MockTransport implements PuenteTransport {
         .toInt();
   }
 
+  // -------------------------------------------- balances + balance moves
+  PuenteResponse _listBalances(String user) {
+    final held = _balances[user] ?? const <Currency, int>{};
+    return _jsonResponse(200, <String, dynamic>{
+      'user_id': user,
+      'balances': [
+        for (final currency in _walletCurrencies)
+          if (held[currency] case final minor?)
+            {
+              'currency': currency.code,
+              'available_minor': minor,
+              'decimals': currency.decimals,
+            },
+      ],
+    });
+  }
+
+  /// `POST /quotes` with `delivery: "own_balance"`. Of two mistakes in one
+  /// request the API names the one it looks at first; the order here is its.
+  PuenteResponse _createMoveQuote(Map<String, dynamic> body) {
+    Never refuse(String error) => throw _MockError.bare(422, error);
+
+    final fromCode = body['source_currency'];
+    final intoCode = body['destination_currency'];
+    Currency supported(Object? code) {
+      final currency = Currency.tryFromCode(code is String ? code : null);
+      if (currency == null || !_moveCurrencies.contains(currency)) {
+        refuse('unsupported currency: $code');
+      }
+      return currency;
+    }
+
+    final from = supported(fromCode);
+    final into = supported(intoCode);
+    if (from == into) {
+      refuse('invalid_request: a balance move needs two currencies');
+    }
+    final minor = body['source_amount_minor'];
+    if (minor is! int) {
+      refuse('invalid_request: source_amount_minor or '
+          'destination_amount_minor is required');
+    }
+    if (minor <= 0) refuse('source_amount_minor must be positive');
+    final rate = _rates['${from.code}->${into.code}'];
+    if (rate == null) {
+      refuse('unsupported corridor: ${from.code} -> ${into.code}');
+    }
+    final amount = Money.fromMinor(minor, from);
+    final target = _convert(amount, into, rate);
+    if (target.minorUnits <= 0) {
+      refuse('source_amount_minor is too small to convert');
+    }
+    final receiver = body['receiver_user_id'];
+    if (receiver != null && receiver != '') {
+      refuse('invalid_request: a balance move names no receiver');
+    }
+    final user = body['sender_user_id'];
+    if (user is! String || user.isEmpty) {
+      refuse('invalid_request: sender_user_id is required for a balance move');
+    }
+    final answer = _storeQuote(
+      principal: amount,
+      target: target,
+      fxRate: _rateText(rate),
+      transferType: 'balance_move',
+      currencyLeg: from == Currency.mxn ? 'CETES' : 'USDC',
+      toWallet: true,
+      id: _uuid.v4(),
+    );
+    _moves[answer.jsonObject['quote_id'] as String] = _MockMove(user, amount);
+    return answer;
+  }
+
+  /// A rate as the API writes the one of a move: cut after eight decimals,
+  /// with no zeros at the end. The two more that are cut take up what a
+  /// `double` is off by.
+  static String _rateText(double rate) {
+    final text = rate.toStringAsFixed(10);
+    return text
+        .substring(0, text.length - 2)
+        .replaceFirst(RegExp(r'\.?0+$'), '');
+  }
+
+  static final RegExp _userIdShape = RegExp(r'^[A-Za-z0-9_.-]{1,128}$');
+  static final RegExp _uuidShape = RegExp(
+      r'^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$',
+      caseSensitive: false);
+
+  /// `POST /balance-moves`. Everything here happens in one turn, so two
+  /// requests never see each other half done.
+  PuenteResponse _createBalanceMove(PuenteRequest request) {
+    if (request.idempotencyKey == null) {
+      return const PuenteResponse(
+        statusCode: 400,
+        headers: {'content-type': 'text/plain; charset=utf-8'},
+        body: 'Missing Idempotency-Key',
+      );
+    }
+    final users = _headerUsers(request);
+    if (users.length != 1 || !_userIdShape.hasMatch(users.single)) {
+      throw _moveRefusals['user_required']!;
+    }
+    final user = users.single;
+
+    // Facts that never change come first.
+    final quoteId = _decodeBody(request)['quote_id'];
+    final quote = _quotes[quoteId];
+    if (quoteId is! String || quote == null) {
+      // Every quote of the API has a UUID; the mock's other quotes do not.
+      throw quoteId is String && _uuidShape.hasMatch(quoteId)
+          ? _moveRefusals['quote_not_found']!
+          : _moveRefusals['invalid_request']!;
+    }
+    final move = _moves[quoteId];
+    if (move == null) throw _moveRefusals['quote_purpose_mismatch']!;
+    if (move.userId != user) throw _moveRefusals['quote_party_mismatch']!;
+    // Before "expired": a repeat, days later, must hear that it moved.
+    if (move.transferId != null) {
+      throw _MockError.coded(409, 'quote_already_used', fields: {
+        'outcome': 'done',
+        'transfer_id': move.transferId,
+      });
+    }
+
+    // Then what can change.
+    final now = clock.now().toUtc();
+    if (!now.isBefore(DateTime.parse(quote['expires_at'] as String))) {
+      throw _moveRefusals['quote_expired']!;
+    }
+    final asked = _refuseNextMoveWith;
+    if (asked != null) {
+      _refuseNextMoveWith = null;
+      throw _moveRefusals[asked]!;
+    }
+    final amount = move.amount;
+    final limit = moveLimitMinor;
+    if (limit != null) {
+      final dayAgo = now.subtract(const Duration(hours: 24));
+      var moved = amount;
+      for (final other in _moves.values) {
+        if (other.userId == user &&
+            other.amount.currency == amount.currency &&
+            (other.movedAt?.isAfter(dayAgo) ?? false)) {
+          moved += other.amount;
+        }
+      }
+      if (moved.minorUnits > limit) throw _moveRefusals['limit_reached']!;
+    }
+    final held = balanceOf(user, amount.currency) ?? 0;
+    if (held < amount.minorUnits) throw _moveRefusals['insufficient_funds']!;
+
+    creditBalance(
+      user,
+      Money.fromMinor(
+        quote['destination_amount_minor'] as int,
+        Currency.fromCode(quote['destination_currency'] as String),
+      ),
+    );
+    _balances[user]![amount.currency] = held - amount.minorUnits;
+    final id = 'tx_${_uuid.v4().replaceAll('-', '').substring(0, 16)}';
+    move
+      ..transferId = id
+      ..movedAt = now;
+    final at = now.toIso8601String();
+    final stored = <String, dynamic>{
+      'id': id,
+      'status': 'settled',
+      'source_amount': quote['source_amount'],
+      'target_amount': quote['target_amount'],
+      'receiver_clabe': null,
+      'receiver_name': null,
+      'memo': null,
+      'reference': null,
+      'created_at': at,
+      'updated_at': at,
+      'quote_id': quoteId,
+      'transfer_type': quote['transfer_type'],
+      'fee_breakdown': quote['fee_breakdown'],
+    };
+    _transfers[id] = stored;
+    return _jsonResponse(201, stored);
+  }
+
+  /// Throw instead of returning [answer], when it is a move's and
+  /// [loseNextMoveAnswer] asks for it.
+  void _maybeLoseMoveAnswer(PuenteRequest request, PuenteResponse answer) {
+    if (!loseNextMoveAnswer ||
+        request.path != '/balance-moves' ||
+        answer.statusCode != 201) {
+      return;
+    }
+    loseNextMoveAnswer = false;
+    throw TransportException(
+      'mock transport: the answer to this move was lost',
+      idempotencyKey: request.idempotencyKey,
+    );
+  }
+
   // ------------------------------------------------------------- transfers
   PuenteResponse _createTransfer(PuenteRequest request) {
     final body = _decodeBody(request);
@@ -588,6 +982,10 @@ class MockTransport implements PuenteTransport {
     if (!clock.now().toUtc().isBefore(expiresAt)) {
       throw _MockError(
           409, 'quote_expired', 'quote $quoteId expired at $expiresAt');
+    }
+    // After "expired" here, and before it in `POST /balance-moves`.
+    if (quote['transfer_type'] == 'balance_move') {
+      throw _moveRefusals['quote_purpose_mismatch']!;
     }
     // Single-use quotes match the real backend contract (DB-enforced by
     // the unique index on external_transfers.metadata->>quote_id).
@@ -700,15 +1098,19 @@ class MockTransport implements PuenteTransport {
       );
     }
     final sourceCurrency = (doc['source_amount'] as Map)['currency'] as String;
+    // What the answer to a move does not hold is on its quote. No collectible
+    // is minted for one.
+    final own = doc['transfer_type'] == 'balance_move';
+    final priced = own ? _quotes[doc['quote_id']]! : doc;
     final suffix = id.length > 6 ? id.substring(id.length - 6) : id;
     return _jsonResponse(200, <String, dynamic>{
       'transaction_id': id,
       'status': 'settled',
       'transfer_type': doc['transfer_type'],
-      'currency_leg': doc['currency_leg'],
+      'currency_leg': priced['currency_leg'],
       'source_amount': doc['source_amount'],
       'target_amount': doc['target_amount'],
-      'fx_rate': doc['fx_rate'],
+      'fx_rate': priced['fx_rate'],
       'fee_breakdown': doc['fee_breakdown'],
       // Vendor-cost fixture: all zeros — real costs come from the backend.
       'vendor_costs': <String, dynamic>{
@@ -723,12 +1125,14 @@ class MockTransport implements PuenteTransport {
       'created_at': doc['created_at'],
       'settled_at': doc['settled_at'] ?? doc['updated_at'],
       // Deterministic cNFT fixture.
-      'cnft': <String, dynamic>{
-        'folio': 'PES-${suffix.toUpperCase()}',
-        'asset_id': null,
-        'metadata_uri': 'mock://receipts/$id',
-        'mint_signature': null,
-      },
+      'cnft': own
+          ? null
+          : <String, dynamic>{
+              'folio': 'PES-${suffix.toUpperCase()}',
+              'asset_id': null,
+              'metadata_uri': 'mock://receipts/$id',
+              'mint_signature': null,
+            },
     });
   }
 
@@ -2565,7 +2969,11 @@ class MockTransport implements PuenteTransport {
   }
 
   // ------------------------------------------------------------- internals
-  PuenteResponse _jsonResponse(int status, Object body) {
+  PuenteResponse _jsonResponse(
+    int status,
+    Object body, {
+    Map<String, String> headers = const {},
+  }) {
     final encoded = jsonEncode(body);
     final requestId = 'req_${_uuid.v4().replaceAll('-', '').substring(0, 16)}';
     return PuenteResponse(
@@ -2573,6 +2981,7 @@ class MockTransport implements PuenteTransport {
       headers: <String, String>{
         'content-type': 'application/json',
         'x-request-id': requestId,
+        ...headers,
       },
       body: encoded,
     );
@@ -2615,7 +3024,21 @@ class MockTransport implements PuenteTransport {
     _depositAddressByUser.clear();
     _cards.clear();
     _cardIdByKey.clear();
+    _balances.clear();
+    _moves.clear();
   }
+}
+
+/// A priced move, and the transfer it became.
+class _MockMove {
+  _MockMove(this.userId, this.amount);
+
+  final String userId;
+
+  /// What leaves.
+  final Money amount;
+  String? transferId;
+  DateTime? movedAt;
 }
 
 class _MockCard {
@@ -2666,8 +3089,55 @@ class _MockCard {
 class _MockError implements Exception {
   final int statusCode;
   final String code;
-  final String message;
-  const _MockError(this.statusCode, this.code, this.message);
+
+  /// `null` in the two shapes that have no `message` field.
+  final String? message;
+
+  /// What stands in `error`, when that is not the code.
+  final String? says;
+
+  /// Whether the body has a `code` field.
+  final bool coded;
+
+  /// More fields for the body.
+  final Map<String, Object?> fields;
+  final int? retryAfterSeconds;
+
+  const _MockError(this.statusCode, this.code, String this.message)
+      : fields = const {},
+        says = null,
+        coded = false,
+        retryAfterSeconds = null;
+
+  /// `{"error": "<code>", "code": "<code>", ...}`, as the balance-move route
+  /// answers. [says] replaces the code in `error`.
+  const _MockError.coded(
+    this.statusCode,
+    this.code, {
+    this.says,
+    this.fields = const {},
+    this.retryAfterSeconds,
+  })  : message = null,
+        coded = true;
+
+  /// `{"error": "<text>"}` and nothing else, as the price route answers.
+  const _MockError.bare(this.statusCode, this.code)
+      : message = null,
+        says = null,
+        coded = false,
+        fields = const {},
+        retryAfterSeconds = null;
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+        'error': says ?? code,
+        if (coded) 'code': code,
+        if (message != null) 'message': message,
+        ...fields,
+      };
+
+  Map<String, String> get headers => {
+        if (retryAfterSeconds != null) 'retry-after': '$retryAfterSeconds',
+      };
 }
 
 class _CachedResponse {

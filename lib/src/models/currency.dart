@@ -5,10 +5,10 @@
 /// `"CETES"`, `"SOL"`) on the JSON boundary so the Dart SDK and Rust server
 /// stay in sync without a schema translation layer.
 ///
-/// One exception runs ahead of the server: [brl]. The mock transport prices
-/// it so Brazil can be built and demoed offline, but `puente_core` does not
-/// track reais yet, so the live backend rejects a BRL quote (422) until it
-/// does.
+/// [brl] is a balance a person can hold, pay from and move money into. No
+/// bank rail or treasury leg carries it yet, and the backend has a rate for
+/// it only when it runs with its mock vendors (local and devnet). Anywhere
+/// else a quote to or from reais is refused (422).
 ///
 /// **Minor units.** Every monetary amount in this SDK is an integer count of
 /// minor units. The number of decimal places per currency lives on the enum
@@ -21,7 +21,7 @@ enum Currency {
   /// Mexican pesos. 2 decimals (centavos).
   mxn('MXN', 2),
 
-  /// Brazilian reais. 2 decimals (centavos). Mock-priced only — see the
+  /// Brazilian reais. 2 decimals (centavos). A wallet balance only — see the
   /// enum docs.
   brl('BRL', 2),
 

@@ -11,7 +11,8 @@ import 'money.dart';
 /// Quotes are stateless: the server may quote the same pair many times at
 /// the same rate, but each [id] is single-use and may be passed to
 /// `POST /v1/transfers` exactly once to convert into a real money
-/// movement.
+/// movement. (A quote of type `balance_move` is spent on
+/// `POST /v1/balance-moves` instead: `BalancesResource.move`.)
 ///
 /// Every monetary value on a quote is **backend truth** — the SDK never
 /// computes fees, FX, totals, or margins; it deserializes what the
@@ -57,13 +58,25 @@ class Quote extends Equatable {
   final CurrencyLeg? currencyLeg;
 
   /// Backend transfer classification (`"p2p_same_region"`,
-  /// `"cross_border"`, …), when the server sent it. Raw string — the set
-  /// is backend-defined.
+  /// `"cross_border"`, `"balance_move"`, …), when the server sent it. Raw
+  /// string — the set is backend-defined.
   final String? transferType;
 
   /// Total cost to the sender (`total_cost_minor`, source currency), when
   /// the server sent it. Never derived locally from amount + fee.
   final Money? totalCost;
+
+  /// When the money arrives (`arrival`), when the server says so.
+  /// `"immediate"`: in the same step that takes it. Raw string — for a
+  /// `null` (a bank payout has it) or a word you do not know, say nothing
+  /// about the time; never guess it from [transferType].
+  final String? arrival;
+
+  /// Whether the payment can still be cancelled once it is made
+  /// (`cancellable`). `true`, for a bank payout, holds **only while the
+  /// transfer is `pending`**: say "until it is on its way to the bank", never
+  /// "at any time". `null` when the server did not say: then say nothing.
+  final bool? cancellable;
 
   /// Build a [Quote].
   const Quote({
@@ -78,6 +91,8 @@ class Quote extends Equatable {
     this.currencyLeg,
     this.transferType,
     this.totalCost,
+    this.arrival,
+    this.cancellable,
   });
 
   /// True when the quote's [expiresAt] has passed *relative to [now]*. The
@@ -127,6 +142,8 @@ class Quote extends Equatable {
       totalCost: json['total_cost_minor'] is int
           ? Money.fromMinor(json['total_cost_minor'] as int, sourceCurrency)
           : null,
+      arrival: _arrival(json),
+      cancellable: _cancellable(json),
     );
   }
 
@@ -155,7 +172,17 @@ class Quote extends Equatable {
             ? Money.fromJson(
                 (json['total_cost'] as Map).cast<String, dynamic>())
             : null,
+        arrival: _arrival(json),
+        cancellable: _cancellable(json),
       );
+
+  // Words about the payment, not money: one this build cannot read is left
+  // out, and the price still stands.
+  static String? _arrival(Map<String, dynamic> json) =>
+      switch (json['arrival']) { final String arrival => arrival, _ => null };
+
+  static bool? _cancellable(Map<String, dynamic> json) =>
+      switch (json['cancellable']) { final bool can => can, _ => null };
 
   /// Encode to the legacy JSON shape (plus the treasury fields when
   /// present). Round-trips through [Quote.fromJson].
@@ -171,6 +198,8 @@ class Quote extends Equatable {
         if (currencyLeg != null) 'currency_leg': currencyLeg!.wire,
         if (transferType != null) 'transfer_type': transferType,
         if (totalCost != null) 'total_cost': totalCost!.toJson(),
+        if (arrival != null) 'arrival': arrival,
+        if (cancellable != null) 'cancellable': cancellable,
       };
 
   @override
@@ -186,5 +215,7 @@ class Quote extends Equatable {
         currencyLeg,
         transferType,
         totalCost,
+        arrival,
+        cancellable,
       ];
 }

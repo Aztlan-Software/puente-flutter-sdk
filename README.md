@@ -172,6 +172,70 @@ print(tenBucks + Money.major(50, Currency.mxn));  // throws StateError
 with integer math, never `double.parse`, so `0.1 + 0.2` is exactly
 `0.30`.
 
+## Balances and moves
+
+A person can hold more than one currency, and move money between their own
+balances: dollars, pesos and reais. `client.balances` reads them, prices a
+move and makes it.
+
+```dart
+for (final b in await puente.balances.list(userId: me)) {
+  // `available` is null for a currency this SDK does not know. The money is
+  // still there: say so, do not leave the row out.
+  print(b.available ?? '${b.availableMinor} of ${b.currencyCode}');
+}
+
+final quote = await puente.balances.quoteMove(
+  userId: me,
+  amount: Money.major(25, Currency.usd),   // what leaves
+  into: Currency.mxn,
+);
+// Show quote.sourceAmount, quote.fee and quote.targetAmount, then:
+final moved = await puente.balances.move(userId: me, quoteId: quote.id);
+print(moved.status.wire);                  // "settled"
+```
+
+* An emptied balance is listed at 0; a currency never used is absent. A
+  failed `list` is not "no balances": keep the last known figures.
+* The price holds for two minutes and pays for one move. The amount that
+  leaves is always the fixed side, so a whole balance moves to exactly 0.
+* **`quotes.create` between two currencies is a bank payout**, with its fee
+  (US$1.00 by default). It never prices a move.
+* The backend has rates for a move only with its mock vendors (local and
+  devnet). Elsewhere the price is refused with `unsupported corridor`. USDC
+  cannot be moved.
+* `Quote.arrival` (`"immediate"`) and `Quote.cancellable` say what the server
+  knows of a payment. When one is `null`, or a word you do not know, show
+  nothing about it. A bank payout is `cancellable` only while its transfer is
+  `pending`: do not promise more than "until it is on its way to the bank".
+* A move also sends the webhook `transfer.settled`, with `kind:
+  "balance_move"`. Leave it out when you add up payments.
+
+### When the answer to a move is lost
+
+One quote moves money once, whatever the key. So after a timeout, a dropped
+connection or a 5xx, make **the same call again**: same quote, same default
+key. That is safe at any age. Never price again while the first move is not
+settled, or the money can move twice.
+
+| Answer to `move` | On the first call | After a lost answer |
+|---|---|---|
+| a `Transfer` | it moved | it moved |
+| 409 `quote_already_used` (`body['transfer_id']`) | it moved | it moved |
+| 409 `quote_expired` (`StaleQuoteException`) | it did not | it did not: price again |
+| 404 `quote_not_found` | it did not | it did not: price again |
+| any other refusal with a `code`: 422 `insufficient_funds`, 429 `limit_reached`, 403 `kyc_required`, 451 `compliance_review`, the location ones | it did not | **not proven yet**: show it, and ask once more when the quote's two minutes are over |
+| 429 `payment_in_progress`, a 409 with no `code`, a 5xx, `TransportException` | not known: ask again | not known: ask again |
+
+A 401 or 403 on a repeat says nothing about the first call. A 409
+`idempotency_key_reused` is a bug in the caller, on either.
+
+The SDK itself repeats a lost answer, a 429 and a 5xx
+(`PuenteConfig.maxRetries`) and does not tell you. An app that needs the two
+columns apart, or that must not wait on `limit_reached` (its `Retry-After` is
+an hour, cut to `maxRetryDelay` for each repeat), sets `maxRetries: 0` and
+asks again itself.
+
 ## Webhook verification
 
 `WebhookVerifier` is **server-side only** (since 0.3.0 it ships in
@@ -240,6 +304,10 @@ final b = await puente.transfers.create(
 );
 ```
 
+`balances.move` is the exception: its default key is `move-<quoteId>`, not a
+random one, so the same call is the same request, also after a restart of the
+app. Do not pass another key for the same quote.
+
 ## Errors
 
 | Class                  | Triggered on                                            |
@@ -281,8 +349,10 @@ final puente = PuenteClient(
 );
 ```
 
-`Authorization` and `Idempotency-Key` headers are masked before they
-reach the observer.
+`Authorization`, `Idempotency-Key` and `X-Puente-User-Id` headers are masked
+before they reach the observer, and so is the user id in a URL
+(`/users/***/balances`, and the `user_id` of a query). Your own idempotency keys are not: put
+no user id in them.
 
 ## Architecture
 
@@ -294,6 +364,7 @@ PuenteClient (facade)
  │    ├── QuotesResource
  │    ├── TransfersResource
  │    ├── AccountsResource
+ │    ├── BalancesResource (balances, and moves between them)
  │    └── ClabeResource
  ├── PuenteRemittance (high-level: quote → transfer → watch)
  ├── WebhookVerifier

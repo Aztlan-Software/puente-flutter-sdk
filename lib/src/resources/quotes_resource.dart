@@ -8,6 +8,11 @@ import 'resource_base.dart';
 /// `POST /v1/quotes` — get a short-lived FX + fee quote for a
 /// cross-currency send.
 ///
+/// Between two currencies this prices a **bank payout** to a CLABE, for
+/// which the backend charges US$1.00 by default. It never prices a move
+/// between two balances of one person: `BalancesResource.quoteMove` does,
+/// and such a move is free.
+///
 /// Quotes are stateless and free; create as many as you like. To convert
 /// a quote into a real movement, pass [Quote.id] to
 /// `TransfersResource.create`.

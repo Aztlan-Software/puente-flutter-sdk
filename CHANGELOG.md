@@ -1,5 +1,44 @@
 # Changelog
 
+## Unreleased - balances, and moves between them
+
+- New `client.balances` (`BalancesResource`):
+  - `list` reads what a person holds, one `PuenteBalance` for each currency
+    that ever had money. A currency this SDK does not know is kept, with
+    `currency == null`; a wrong minor unit is a `DecodeException`.
+  - `quoteMove` prices a move between two of the person's own balances
+    (`POST /v1/quotes` with `delivery: "own_balance"`). It always fixes the
+    amount that leaves, and refuses an answer that priced something else.
+  - `move` makes it (`POST /v1/balance-moves`). The default key is
+    `move-<quoteId>`, and it never refuses an expired quote by itself: the same
+    call can be made again at any age after a lost answer, and moves the money
+    once. The README has the table of what each answer proves.
+- **`quotes.create` between two currencies is a bank payout** (US$1.00 by
+  default on the backend), as it always was. It never prices a move.
+- **Needs a backend with these routes.** An older one refuses the price, or
+  answers it with another kind of quote, which `quoteMove` does not hand over.
+  A rate exists only with the backend's mock vendors.
+- `Quote.arrival` and `Quote.cancellable`, both nullable, read when the server
+  sends them. `null` means that the server did not say.
+- `MockTransport` serves the three routes, with a ledger of its own:
+  `creditBalance` and `balanceOf`, `moveLimitMinor`, `refuseNextMoveWith` (one
+  refusal by its code) and `loseNextMoveAnswer` (the money moves, the answer
+  does not arrive). Only moves touch these balances: payments and deposits in
+  the mock leave them alone. Its quotes between wallets now carry `arrival:
+  "immediate"` and `cancellable: false`, and a bank payout `arrival: null` and
+  `cancellable: true` (true only while the transfer is `pending`), as the
+  backend answers.
+- The mock and a real backend are held to one list of answers to a move
+  (`test/support/move_contract.dart`): the order of the checks, the codes, the
+  bodies, the replay of a key.
+- In the mock, `409 idempotency_key_reused` and `403 user_mismatch` now have
+  the backend's body, with the code in `code`. `ApiException.code` reads the
+  same as before.
+- `HttpTransport` hides the user id in a URL from observers:
+  `/users/***/balances`, and the `user_id` in the query of `deposits.list`.
+- The comments that said the backend has no reais and serves no transfers were
+  out of date, and are corrected.
+
 ## Unreleased - the confirmed prices in the mock
 
 - `MockTransport` now adds no fee to a quote in two currencies
@@ -17,8 +56,9 @@
 - The price of an instant withdrawal is not in the mock: the backend has no
   standard or instant choice yet, so there is no shape to copy. The mock does
   not have the backend's `p2p_fx` type either (two accounts in two
-  currencies): its one quote in two currencies is `cross_border`, which pays
-  out to a CLABE.
+  currencies): its one *payment* quote in two currencies is `cross_border`,
+  which pays out to a CLABE. A move between two balances of one person is
+  priced on its own (see the section above).
 
 ## Unreleased - cards
 

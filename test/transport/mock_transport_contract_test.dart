@@ -52,6 +52,22 @@ void main() {
       expect(q.totalCost, const Money.fromMinor(5000, Currency.usd));
     });
 
+    test('a wallet has it at once, a bank payout can still be cancelled',
+        () async {
+      Future<Quote> into(Currency target) => client.quotes.create(
+            sourceAmount: const Money.fromMinor(5000, Currency.usd),
+            targetCurrency: target,
+          );
+      final wallet = await into(Currency.usd);
+      expect(wallet.arrival, 'immediate');
+      expect(wallet.cancellable, isFalse);
+      final bank = await into(Currency.mxn);
+      // As the API says of a payout: no arrival time, and cancellable (while
+      // it is pending).
+      expect(bank.arrival, isNull);
+      expect(bank.cancellable, isTrue);
+    });
+
     // The confirmed price list: $0 and no exchange margin between Pesito
     // accounts, whatever the pair (Aztlan-Software/Puente issue 111).
     for (final (Money source, Currency target, int delivered)

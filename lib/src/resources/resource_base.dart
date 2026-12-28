@@ -28,7 +28,8 @@ import '../transport/puente_transport.dart';
 ///   so an ambiguous outcome stays safely retryable. A change to a card
 ///   takes none: see `CardsResource`.
 /// * Validating caller-supplied path identifiers ([pathSegment]) before
-///   they are interpolated into a URL.
+///   they are interpolated into a URL, and the user id a call acts for
+///   ([actingAs]).
 /// * Decoding response bodies through [decode] / [decodeList] so a wire
 ///   mismatch surfaces as a typed [DecodeException] instead of a raw
 ///   `FormatException`.
@@ -138,6 +139,30 @@ abstract class ResourceBase {
       }
     }
     return value;
+  }
+
+  /// The server's characters and length for a user id, checked before
+  /// anything is sent. One letter or digit at least: `..` names nobody.
+  static final RegExp _userId =
+      RegExp(r'^(?=.*[A-Za-z0-9])[A-Za-z0-9_.-]{1,128}$');
+
+  /// The header that names the person a call acts for.
+  ///
+  /// The server reads an idempotency key together with this header, so a
+  /// repeat without it is a different request.
+  ///
+  /// Throws [InvalidArgumentException] when [userId] is not a user id.
+  @protected
+  Map<String, String> actingAs(String userId) {
+    if (!_userId.hasMatch(userId)) {
+      throw InvalidArgumentException(
+        'must be 1 to 128 letters, digits, "_", "-" or ".", '
+        'with a letter or a digit',
+        parameter: 'userId',
+        value: userId,
+      );
+    }
+    return <String, String>{'X-Puente-User-Id': userId};
   }
 
   /// Build a model from a successful [response], converting any decode
