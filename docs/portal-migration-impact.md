@@ -21,8 +21,9 @@ Verified structural facts:
   secp256k1|ed25519|FlutterSecureStorage` returns nothing load-bearing; there is no `getBalance`, no
   `Wallet` model, and no signing method anywhere.
 - **`PuenteSigningRequest` is a pass-through.** The sealed union (`evm_transaction |
-  evm_erc20_approval | solana_transaction | unknown`) is built server-side and forwarded verbatim by
-  the app's wallet connector; the SDK never constructs, mutates, or signs it. Whether the backend
+  evm_erc20_approval | solana_transaction | unknown`) is built server-side and handed to the app's
+  wallet connector, which encodes its quantity fields as 0x hex for the wallet; the SDK never
+  constructs, mutates, or signs it. Whether the backend
   produced that request via Turnkey or Portal does not change its wire shape.
 - **Auth is unchanged.** The SDK authenticates with a `tokenProvider` (user-scoped session /
   applicant `pat_` tokens) or an API key over TLS; the signer swap does not touch the auth surface,

@@ -90,9 +90,15 @@ class DepositSession extends Equatable {
 
   /// ERC-20 approval to sign first, when the current allowance is
   /// insufficient. `null` when no approval is needed. Set by `prepare`.
+  ///
+  /// An [UnknownSigningRequest] when it is an EVM request that cannot be
+  /// read: see [fromJson].
   final PuenteSigningRequest? approval;
 
   /// The route transaction to sign and broadcast. Set by `prepare`.
+  ///
+  /// An [UnknownSigningRequest] when it is an EVM request that cannot be
+  /// read: see [fromJson].
   final PuenteSigningRequest? transaction;
 
   /// Source-chain transaction hash reported via `reportSubmission`.
@@ -181,6 +187,14 @@ class DepositSession extends Equatable {
   /// response is not a deposit session (missing `id`, `created_at`, or
   /// `source_amount_minor`) so malformed server output surfaces as a
   /// typed error instead of a cast crash.
+  ///
+  /// A session is read to show a deposit and to follow it. So an EVM
+  /// signing request with a field that cannot be read (see
+  /// [EvmTransactionSigningRequest.fromJson]) does not fail the session: it
+  /// is handed over in [approval] or [transaction] as an
+  /// [UnknownSigningRequest] with its payload as it came. It is not a
+  /// request to sign. The answer of `prepare` is read by the full rules
+  /// (see `PreparedDeposit.fromJson`).
   factory DepositSession.fromJson(Map<String, dynamic> json) => DepositSession(
         id: _requireString(json, 'id'),
         userId: json['user_id'] as String?,
@@ -207,14 +221,8 @@ class DepositSession extends Equatable {
             : null,
         providerRouteId: json['provider_route_id'] as String?,
         spender: json['spender'] as String?,
-        approval: json['approval'] is Map
-            ? PuenteSigningRequest.fromJson(
-                (json['approval'] as Map).cast<String, dynamic>())
-            : null,
-        transaction: json['transaction'] is Map
-            ? PuenteSigningRequest.fromJson(
-                (json['transaction'] as Map).cast<String, dynamic>())
-            : null,
+        approval: _signingRequest(json['approval']),
+        transaction: _signingRequest(json['transaction']),
         sourceTxHash: json['source_tx_hash'] as String?,
         destinationTxSignature: json['destination_tx_signature'] as String?,
         failureCode: json['failure_code'] as String?,
@@ -290,6 +298,21 @@ class DepositSession extends Equatable {
           'credited_at': creditedAt!.toUtc().toIso8601String(),
         if (sweptAt != null) 'swept_at': sweptAt!.toUtc().toIso8601String(),
       };
+
+  /// The signing request in [raw], or `null` when there is none.
+  ///
+  /// One that the rules of its type refuse is kept as an
+  /// [UnknownSigningRequest]: a deposit that was sent can still be read,
+  /// and one such session does not fail a whole list.
+  static PuenteSigningRequest? _signingRequest(Object? raw) {
+    if (raw is! Map) return null;
+    final json = raw.cast<String, dynamic>();
+    try {
+      return PuenteSigningRequest.fromJson(json);
+    } on FormatException {
+      return UnknownSigningRequest.fromJson(json);
+    }
+  }
 
   static String _requireString(Map<String, dynamic> json, String key) {
     final raw = json[key];

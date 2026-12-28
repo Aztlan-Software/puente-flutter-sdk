@@ -70,6 +70,7 @@ jobs:
           test/security/moves_2026_12_28_test.dart
           test/models
           test/resources/balances_resource_test.dart
+          test/resources/deposits_signing_request_test.dart
           test/transport/http_transport_platform_test.dart
           test/transport/browser_redirect_test.dart
           test/client/secret_key_rule_test.dart

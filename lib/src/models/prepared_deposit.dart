@@ -8,8 +8,9 @@ import 'signing_request.dart';
 ///
 /// Signing order: sign+broadcast [approval] first when non-null (exact
 /// allowance for the route [spender]), then [transaction]. Both payloads
-/// are built and validated server-side; the SDK passes them through
-/// verbatim.
+/// are built and validated server-side; the SDK changes nothing in them.
+/// The quantity fields of an EVM request are unsigned decimal strings: the
+/// caller encodes them for the wallet (see [EvmTransactionSigningRequest]).
 class PreparedDeposit extends Equatable {
   /// The full post-prepare session (status `prepared`, route locked).
   final DepositSession session;
@@ -41,10 +42,17 @@ class PreparedDeposit extends Equatable {
   /// Decode from the prepare response (a session doc with `approval`,
   /// `transaction`, `spender`, `provider_route_id` added). Throws
   /// [FormatException] when `transaction` is missing — a prepare response
-  /// without a transaction to sign is malformed.
+  /// without a transaction to sign is malformed. Throws it too when an EVM
+  /// signing request has an address, call data, a chain id or a quantity
+  /// that cannot be read (see [EvmTransactionSigningRequest.fromJson]).
+  ///
+  /// These are the requests that are signed, so they are read here by the
+  /// full rules. [DepositSession.fromJson] alone would hand a request that
+  /// cannot be read over as an [UnknownSigningRequest].
   factory PreparedDeposit.fromJson(Map<String, dynamic> json) {
     final session = DepositSession.fromJson(json);
-    final transaction = session.transaction;
+    final approval = _signingRequest(json['approval']);
+    final transaction = _signingRequest(json['transaction']);
     if (transaction == null) {
       throw const FormatException(
         'PreparedDeposit.fromJson: missing "transaction" signing request',
@@ -52,12 +60,18 @@ class PreparedDeposit extends Equatable {
     }
     return PreparedDeposit(
       session: session,
-      approval: session.approval,
+      approval: approval,
       transaction: transaction,
       spender: session.spender,
       providerRouteId: session.providerRouteId,
     );
   }
+
+  /// The signing request in [raw], or `null` when there is none. Throws
+  /// [FormatException] for one that the rules of its type refuse.
+  static PuenteSigningRequest? _signingRequest(Object? raw) => raw is Map
+      ? PuenteSigningRequest.fromJson(raw.cast<String, dynamic>())
+      : null;
 
   /// Encode back to the wire shape (delegates to the session, which
   /// already carries the prepare fields).

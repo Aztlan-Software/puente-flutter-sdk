@@ -1,5 +1,33 @@
 # Changelog
 
+## Unreleased - deposits: signing requests
+
+- `EvmTransactionSigningRequest` and `EvmErc20ApprovalSigningRequest` are
+  checked when they are read. `deposits.prepare` throws a `DecodeException`
+  when `from` or `to` is not `0x` and 40 hex digits, `data` is not `0x` and
+  whole bytes of hex, `chain_id` is not a whole number above 0, or a quantity
+  that is present (`value`, `gas_limit`, a fee cap, `amount_minor`) is not an
+  unsigned decimal string or a `0x` hex string. A missing address or call
+  data used to be read as an empty string, a chain id that could not be read
+  as 0, and a quantity given as a JSON number as its digits.
+- A call that reads a session (`retrieve`, `list`, `watch`, and the others
+  that answer with a `DepositSession`) does not fail for such a request: the
+  deposit can still be shown and followed. The request is handed over in
+  `approval` or `transaction` as an `UnknownSigningRequest` with its payload
+  as it came. Its `type` is still the EVM one, and it is not a request to
+  sign.
+- `0x` alone is still call data for a transaction, and not for an approval.
+  A chain id is still read from a JSON number or from its digits as a string.
+  Requests of the Solana type and of an unknown type are read as before.
+- Docs: the quantity fields of an EVM signing request (`value`, `gasLimit`,
+  the fee caps) are unsigned decimal strings, as the backend built them. A
+  wallet's `eth_sendTransaction` takes `0x` hex quantities, so the caller
+  encodes each one at the wallet boundary. The docs used to say that they go
+  to the wallet as they are. The SDK has no encoder.
+- The signing request classes have a `toString` that gives the type and the
+  chain id (the network for Solana, the type alone for an unknown one), and
+  no address, call data or amount.
+
 ## Unreleased - moves: one request, and answers that cannot be right
 
 Fixes from the review of `client.balances` on 2026-12-28.
