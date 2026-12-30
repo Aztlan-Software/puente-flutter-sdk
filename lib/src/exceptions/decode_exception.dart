@@ -15,6 +15,10 @@ import 'puente_exception.dart';
 ///
 /// **This is not a retry signal.** The request already succeeded server-side
 /// — retrying re-executes it. Report [requestId] to Puente support instead.
+///
+/// `BalancesResource.move` is the exception: there the same call may be made
+/// again, because one quote moves money once. After this exception it is not
+/// known whether the money moved, and the same call again is how to learn it.
 class DecodeException extends PuenteException {
   /// The model or field that failed to decode (`'Quote'`, `'Money.amount'`).
   final String target;

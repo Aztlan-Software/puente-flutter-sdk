@@ -13,6 +13,7 @@ import '../observability/puente_observer.dart';
 import 'puente_request.dart';
 import 'puente_response.dart';
 import 'puente_transport.dart';
+import 'user_id_text.dart';
 
 /// Transport that talks to a real Puente Railway server over HTTPS.
 ///
@@ -31,7 +32,9 @@ import 'puente_transport.dart';
 ///
 /// Handles:
 /// * Exponential backoff with jitter on retryable status codes (429,
-///   500–599) and transport errors.
+///   500–599) and transport errors. A request with `autoRetry: false` is
+///   sent once: a move between balances, and a change that lets a card pay
+///   again.
 /// * `Retry-After` header — server-recommended wait wins when present.
 /// * Distinct [TransportException] (no response) vs [PuenteResponse]
 ///   with a non-2xx status (server answered).
@@ -41,6 +44,10 @@ import 'puente_transport.dart';
 ///   throws a [TransportException] without retrying.
 /// * A timed-out attempt is aborted, releasing its connection.
 /// * A [TransportException] never names the request's path or query.
+/// * An observer sees `***` in place of a URL's user id (the segment after
+///   `/users/`, a `user_id` in the query), which can be the digits of a phone
+///   number. The same goes for a request id in which the server repeats the
+///   id of the `X-Puente-User-Id` header.
 ///
 /// Does NOT translate non-2xx into typed exceptions. That's the resource
 /// layer's job; transport just delivers bytes.
@@ -65,6 +72,7 @@ class HttpTransport implements PuenteTransport {
   @override
   Future<PuenteResponse> send(PuenteRequest request) async {
     final url = _buildUri(request);
+    final observedUrl = _maskUserId(url);
 
     var attempt = 0;
     while (true) {
@@ -93,7 +101,7 @@ class HttpTransport implements PuenteTransport {
 
       _observer.onRequest(PuenteRequestEvent(
         method: request.method,
-        url: url,
+        url: observedUrl,
         headers: _maskSensitive(mergedHeaders),
         attempt: attempt,
         idempotencyKey: request.idempotencyKey,
@@ -122,11 +130,15 @@ class HttpTransport implements PuenteTransport {
       }
 
       if (response != null) {
+        // A server can repeat the person's id in its request id.
+        final requestId = response.requestId;
         _observer.onResponse(PuenteResponseEvent(
           method: request.method,
-          url: url,
+          url: observedUrl,
           statusCode: response.statusCode,
-          requestId: response.requestId,
+          requestId: requestId == null
+              ? null
+              : hideUserIdInRequestId(requestId, userIdOf(request)),
           elapsed: clock.now().difference(started),
           attempt: attempt,
         ));
@@ -169,7 +181,7 @@ class HttpTransport implements PuenteTransport {
         );
         _observer.onError(PuenteErrorEvent(
           method: request.method,
-          url: url,
+          url: observedUrl,
           error: ex,
           stackTrace: stack,
         ));
@@ -183,7 +195,7 @@ class HttpTransport implements PuenteTransport {
       );
       _observer.onRetry(PuenteRetryEvent(
         method: request.method,
-        url: url,
+        url: observedUrl,
         reason: response != null
             ? 'status ${response.statusCode}'
             : 'transport ${transportError.runtimeType}',
@@ -357,6 +369,24 @@ class HttpTransport implements PuenteTransport {
       queryParameters: request.query.isEmpty ? null : request.query,
     );
     return url;
+  }
+
+  /// [url] with the segment after `users`, and a `user_id` in the query,
+  /// hidden.
+  static Uri _maskUserId(Uri url) {
+    var masked = url;
+    final segments = url.pathSegments;
+    if (segments.contains('users')) {
+      masked = masked.replace(pathSegments: [
+        for (var i = 0; i < segments.length; i++)
+          i > 0 && segments[i - 1] == 'users' ? '***' : segments[i],
+      ]);
+    }
+    final query = url.queryParameters;
+    if (query.containsKey('user_id')) {
+      masked = masked.replace(queryParameters: {...query, 'user_id': '***'});
+    }
+    return masked;
   }
 
   Future<Map<String, String>> _mergeHeaders(PuenteRequest request) async {

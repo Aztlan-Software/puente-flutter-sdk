@@ -52,6 +52,22 @@ void main() {
       expect(q.totalCost, const Money.fromMinor(5000, Currency.usd));
     });
 
+    test('a wallet has it at once, a bank payout can still be cancelled',
+        () async {
+      Future<Quote> into(Currency target) => client.quotes.create(
+            sourceAmount: const Money.fromMinor(5000, Currency.usd),
+            targetCurrency: target,
+          );
+      final wallet = await into(Currency.usd);
+      expect(wallet.arrival, 'immediate');
+      expect(wallet.cancellable, isFalse);
+      final bank = await into(Currency.mxn);
+      // As the API says of a payout: no arrival time, and cancellable (while
+      // it is pending).
+      expect(bank.arrival, isNull);
+      expect(bank.cancellable, isTrue);
+    });
+
     // The confirmed price list: $0 and no exchange margin between Pesito
     // accounts, whatever the pair (Aztlan-Software/Puente issue 111).
     for (final (Money source, Currency target, int delivered)
@@ -435,6 +451,37 @@ void main() {
               .having((e) => e.serverEmitted, 'serverEmitted', true)),
         );
       });
+    });
+
+    test('a quote that has paid says so at any age, never "expired"', () async {
+      final t0 = DateTime.utc(2026, 7, 1, 12);
+      Future<Transfer> pay(Quote quote, String key) => client.transfers.create(
+            quoteId: quote.id,
+            receiverClabe: '012180012345678901',
+            receiverName: 'María García López',
+            idempotencyKey: key,
+          );
+      final used = throwsA(isA<ApiException>()
+          .having((e) => e.statusCode, 'statusCode', 409)
+          .having((e) => e.code, 'code', 'quote_already_used'));
+      late final Quote q;
+      late final Transfer paid;
+      await withClock(Clock.fixed(t0), () async {
+        q = await client.quotes.create(
+          sourceAmount: const Money.fromMinor(10000, Currency.usd),
+          targetCurrency: Currency.mxn,
+        );
+        paid = await pay(q, 'first');
+        await expectLater(pay(q, 'second'), used);
+      });
+      // Long after the two minutes of the quote.
+      for (final later in const [Duration(minutes: 3), Duration(days: 3)]) {
+        await withClock(Clock.fixed(t0.add(later)), () async {
+          await expectLater(pay(q, 'third'), used, reason: '$later');
+          // The key that paid still answers with the payment.
+          expect((await pay(q, 'first')).id, paid.id, reason: '$later');
+        });
+      }
     });
   });
 }

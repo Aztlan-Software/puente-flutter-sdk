@@ -1,5 +1,163 @@
 # Changelog
 
+## Unreleased - deposits: signing requests
+
+- `EvmTransactionSigningRequest` and `EvmErc20ApprovalSigningRequest` are
+  checked when they are read. `deposits.prepare` throws a `DecodeException`
+  when `from` or `to` is not `0x` and 40 hex digits, `data` is not `0x` and
+  whole bytes of hex, `chain_id` is not a whole number above 0, or a quantity
+  that is present (`value`, `gas_limit`, a fee cap, `amount_minor`) is not an
+  unsigned decimal string or a `0x` hex string. A missing address or call
+  data used to be read as an empty string, a chain id that could not be read
+  as 0, and a quantity given as a JSON number as its digits.
+- A call that reads a session (`retrieve`, `list`, `watch`, and the others
+  that answer with a `DepositSession`) does not fail for such a request: the
+  deposit can still be shown and followed. The request is handed over in
+  `approval` or `transaction` as an `UnknownSigningRequest` with its payload
+  as it came. Its `type` is still the EVM one, and it is not a request to
+  sign.
+- `0x` alone is still call data for a transaction, and not for an approval.
+  A chain id is still read from a JSON number or from its digits as a string.
+  Requests of the Solana type and of an unknown type are read as before.
+- Docs: the quantity fields of an EVM signing request (`value`, `gasLimit`,
+  the fee caps) are unsigned decimal strings, as the backend built them. A
+  wallet's `eth_sendTransaction` takes `0x` hex quantities, so the caller
+  encodes each one at the wallet boundary. The docs used to say that they go
+  to the wallet as they are. The SDK has no encoder.
+- The signing request classes have a `toString` that gives the type and the
+  chain id (the network for Solana, the type alone for an unknown one), and
+  no address, call data or amount.
+
+## Unreleased - moves: one request, and answers that cannot be right
+
+Fixes from the review of `client.balances` on 2026-12-28.
+
+- **`balances.move` is sent once.** The SDK no longer repeats it by itself
+  after a lost answer, a 429 or a 5xx, whatever `PuenteConfig.maxRetries`
+  says. With the default of 3, the refusal of a repeat (`insufficient_funds`,
+  for one) was thrown as if it answered the first request, which could still
+  arrive and move the money. The caller now always gets the first answer, and
+  makes the same call again itself: same quote, same key. `quoteMove` and
+  `list` are repeated as before.
+- `quoteMove` also refuses, with a `DecodeException` that keeps the
+  idempotency key, an answer that cannot be a price: an amount that arrives
+  of 0 or less, a fee below 0 (the total fee, or an item of the fee
+  breakdown), a total cost below the amount that leaves, and an id that
+  `move` could not send.
+- **The SDK decides no fee.** `quoteMove` hands over a price with a fee above
+  0, or with a total cost above the amount that leaves, as it came. Show
+  `quote.fee` and `quote.totalCost`, and do not assume that a move costs
+  nothing.
+- On the web, `Quote.fromJson` refuses an amount past 2^53 in the current
+  wire shape, as `Money.fromJson` already did in the legacy one: the number
+  has lost precision before the SDK sees it. `FeeBreakdown.fromJson` does the
+  same for the four amounts of a fee breakdown. Every call that reads a
+  quote, a transfer or a receipt gets a `DecodeException` for it.
+- `move` also refuses, with a `DecodeException` that keeps the key, a
+  `Transfer` that is not `settled`, or whose `transferType` is not
+  `balance_move`. An answer with no `transferType` is still accepted.
+- `move` checks the quote id whatever the key is, and also refuses a space
+  and a character that is not ASCII: the id goes into the `Idempotency-Key`
+  header. It is an `InvalidArgumentException`, before anything is sent.
+- A balance below 0 is handed over as it came (`PuenteBalance.availableMinor`,
+  and `available` as `Money`): the caller decides how to show it. A fraction,
+  a number given as a string, and wrong decimals for a known currency are
+  refused as before.
+- `balances.list` refuses, with a `DecodeException`, an answer whose
+  `user_id` is not the person that was asked for. An answer with no `user_id`
+  is still accepted.
+- **The backend's answer to another person's quote changes in the same
+  release.** `POST /v1/balance-moves` with it is `404 quote_not_found`, as an
+  id that nobody has. It was `422 quote_party_mismatch`, or `422
+  quote_purpose_mismatch` for the other person's payment quote. A person's
+  own quote of another kind is still `422 quote_purpose_mismatch`. The
+  backend sends `quote_party_mismatch` for a move in one case only: the
+  person's own quote, priced under another of their own ids than the one the
+  call names. The SDK reads it as it reads any code: the money did not move.
+- `MockTransport` follows:
+  - A move on another person's quote is `404 quote_not_found`. The mock knows
+    whose a quote is when the request that priced it named a person.
+  - **Final answers stay final.** After `refuseNextMoveWith =
+    'quote_expired'` the quote stays expired, after `'quote_not_found'` it is
+    gone, and `'quote_purpose_mismatch'` and `'invalid_request'` repeat for
+    that quote. Each used to be given once, and the same quote then moved.
+  - `refuseNextMoveWith = 'in_progress'` plays a first request that is still
+    running under the same key: `409` in plain text, with no `code`. `move`
+    throws it as an `ApiException` with `statusCode` 409 and no `code`.
+  - `refuseNextMoveWith = 'quote_party_mismatch'` is now an `ArgumentError`.
+  - `POST /transfers` with a quote that has paid answers `409
+    quote_already_used` at any age. Once the quote's two minutes were over it
+    answered `quote_expired`.
+- **The id of the person a call acts for stays out of the message of an
+  exception, and out of an observer's events, when the server repeats it.**
+  A refusal such as `"user <id> is blocked"` used to put the id into
+  `ApiException.message`, and so into logs. For every call that sends
+  `X-Puente-User-Id` (`client.balances`, `client.cards`), the SDK now writes
+  `***` in place of the id in the message and the field errors of the
+  exception, and in a request id, in exceptions and in
+  `PuenteResponseEvent.requestId`. A cause of a `DecodeException` of
+  `client.balances` that quotes the id is kept as its text, with `***`. In a
+  request id the id is replaced wherever its characters stand: `req_<id>`
+  becomes `req_***`. The SDK's own message for an answer that says nothing
+  (`HTTP <status>`) is left as it is.
+- **What stays.** A call that names a person in the body or the query is
+  not covered (`client.deposits`, `client.transfers`,
+  `client.onboarding.createApplicant`): the text of its exceptions is the
+  server's, as it came. In a message the id is hidden where it stands as a
+  whole word: in another letter case, encoded, or inside a longer word it
+  stays.
+  `ApiException.code` and `ApiException.body` are never changed, so text
+  that a server sends in place of a code stays in `code`, and in
+  `ApiException.toString()`, which prints the code.
+- Docs: the table of answers to `move`, in the README and on the method, has
+  a row for a `DecodeException` and one for an `ApiException` with no `code`.
+  Both mean "not known: make the same call again". The class doc of
+  `DecodeException` says that a move may be made again.
+- Tests: `test/support/move_contract.dart` also holds the answers after a
+  quote's expiry. The mock moves its clock for them; the live test waits two
+  minutes when `PUENTE_LIVE_WAIT_FOR_EXPIRY=1` is set.
+  `test/security/moves_2026_12_28_test.dart` plays a hostile or broken server
+  against `list`, `quoteMove` and `move`.
+
+## Unreleased - balances, and moves between them
+
+- New `client.balances` (`BalancesResource`):
+  - `list` reads what a person holds, one `PuenteBalance` for each currency
+    that ever had money. A currency this SDK does not know is kept, with
+    `currency == null`; a wrong minor unit is a `DecodeException`.
+  - `quoteMove` prices a move between two of the person's own balances
+    (`POST /v1/quotes` with `delivery: "own_balance"`). It always fixes the
+    amount that leaves, and refuses an answer that priced something else.
+  - `move` makes it (`POST /v1/balance-moves`). The default key is
+    `move-<quoteId>`, and it never refuses an expired quote by itself: the same
+    call can be made again at any age after a lost answer, and moves the money
+    once. The README has the table of what each answer proves.
+- **`quotes.create` between two currencies is a bank payout** (US$1.00 by
+  default on the backend), as it always was. It never prices a move.
+- **Needs a backend with these routes.** An older one refuses the price, or
+  answers it with another kind of quote, which `quoteMove` does not hand over.
+  A rate exists only with the backend's mock vendors.
+- `Quote.arrival` and `Quote.cancellable`, both nullable, read when the server
+  sends them. `null` means that the server did not say.
+- `MockTransport` serves the three routes, with a ledger of its own:
+  `creditBalance` and `balanceOf`, `moveLimitMinor`, `refuseNextMoveWith` (one
+  refusal by its code) and `loseNextMoveAnswer` (the money moves, the answer
+  does not arrive). Only moves touch these balances: payments and deposits in
+  the mock leave them alone. Its quotes between wallets now carry `arrival:
+  "immediate"` and `cancellable: false`, and a bank payout `arrival: null` and
+  `cancellable: true` (true only while the transfer is `pending`), as the
+  backend answers.
+- The mock and a real backend are held to one list of answers to a move
+  (`test/support/move_contract.dart`): the order of the checks, the codes, the
+  bodies, the replay of a key.
+- In the mock, `409 idempotency_key_reused` and `403 user_mismatch` now have
+  the backend's body, with the code in `code`. `ApiException.code` reads the
+  same as before.
+- `HttpTransport` hides the user id in a URL from observers:
+  `/users/***/balances`, and the `user_id` in the query of `deposits.list`.
+- The comments that said the backend has no reais and serves no transfers were
+  out of date, and are corrected.
+
 ## Unreleased - the confirmed prices in the mock
 
 - `MockTransport` now adds no fee to a quote in two currencies
@@ -17,8 +175,9 @@
 - The price of an instant withdrawal is not in the mock: the backend has no
   standard or instant choice yet, so there is no shape to copy. The mock does
   not have the backend's `p2p_fx` type either (two accounts in two
-  currencies): its one quote in two currencies is `cross_border`, which pays
-  out to a CLABE.
+  currencies): its one *payment* quote in two currencies is `cross_border`,
+  which pays out to a CLABE. A move between two balances of one person is
+  priced on its own (see the section above).
 
 ## Unreleased - cards
 

@@ -2,6 +2,7 @@ import 'package:http/http.dart' as http;
 
 import '../observability/puente_observer.dart';
 import '../resources/accounts_resource.dart';
+import '../resources/balances_resource.dart';
 import '../resources/cards_resource.dart';
 import '../resources/clabe_resource.dart';
 import '../resources/deposits_resource.dart';
@@ -118,6 +119,7 @@ class PuenteClient {
         quotes = QuotesResource(transport),
         transfers = TransfersResource(transport),
         accounts = AccountsResource(transport),
+        balances = BalancesResource(transport),
         clabe = ClabeResource(transport),
         onboarding = OnboardingResource(transport),
         kyc = KycResource(transport, environment: config.environment),
@@ -175,6 +177,10 @@ class PuenteClient {
 
   /// Account / KYC management.
   final AccountsResource accounts;
+
+  /// What a person holds in each currency, and moves between two of their
+  /// own balances.
+  final BalancesResource balances;
 
   /// A person's virtual card: issue, read, freeze, unfreeze, cancel, and
   /// what it may pay for.

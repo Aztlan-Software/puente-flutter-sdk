@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:clock/clock.dart';
 import 'package:puente_railway/puente_railway.dart';
 import 'package:test/test.dart';
@@ -109,6 +111,49 @@ void main() {
       expect(q.feeBreakdown, isNull);
     });
 
+    group('arrival and cancellable', () {
+      Map<String, dynamic> backend([Map<String, dynamic> more = const {}]) => {
+            'quote_id': 'q_1',
+            'source_amount_minor': 5000,
+            'source_currency': 'USD',
+            'destination_amount_minor': 5000,
+            'destination_currency': 'USD',
+            'fx_rate': '1',
+            'total_fee_minor': 0,
+            'total_cost_minor': 5000,
+            'expires_at': '2026-07-01T00:02:00Z',
+            ...more,
+          };
+
+      test('are read when the server sends them, and survive a round trip', () {
+        final q = Quote.fromJson(
+            backend({'arrival': 'immediate', 'cancellable': false}));
+        expect(q.arrival, 'immediate');
+        expect(q.cancellable, isFalse);
+        expect(Quote.fromJson(q.toJson()), q);
+        expect(q, isNot(Quote.fromJson(backend())));
+      });
+
+      test('are null when it does not, or says something else', () {
+        for (final more in <Map<String, dynamic>>[
+          {},
+          {'arrival': null, 'cancellable': null},
+          {
+            'arrival': {'days': 1},
+            'cancellable': 'no',
+          },
+        ]) {
+          final q = Quote.fromJson(backend(more));
+          expect(q.arrival, isNull);
+          expect(q.cancellable, isNull);
+          expect(q.toJson(), isNot(contains('arrival')));
+          expect(q.toJson(), isNot(contains('cancellable')));
+          // The price still stands.
+          expect(q.totalCost, const Money.fromMinor(5000, Currency.usd));
+        }
+      });
+    });
+
     test('unparseable fx_rate degrades to 0 (display-only field)', () {
       final q = Quote.fromJson({
         'quote_id': 'q_badrate',
@@ -121,6 +166,43 @@ void main() {
         'expires_at': '2026-07-01T00:02:00Z',
       });
       expect(q.exchangeRate, 0);
+    });
+
+    test('an amount past 2^53 is exact, or it is refused', () {
+      // True when compiled to JavaScript, where an int is a double.
+      const intIsDouble = identical(0, 0.0);
+      // As text: JavaScript cannot hold this number in a literal.
+      const big = '9007199254740993';
+      const fields = {
+        'source_amount_minor': '100',
+        'destination_amount_minor': '100',
+        'total_fee_minor': '0',
+        'total_cost_minor': '100',
+      };
+      for (final field in fields.keys) {
+        final amounts = [
+          for (final MapEntry(:key, :value) in fields.entries)
+            '"$key": ${key == field ? big : value}',
+        ].join(', ');
+        final json = (jsonDecode(
+          '{"quote_id": "q_big", "source_currency": "USD", '
+          '"destination_currency": "USD", "fx_rate": "1", '
+          '"expires_at": "2026-07-01T00:02:00Z", $amounts}',
+        ) as Map)
+            .cast<String, dynamic>();
+        if (intIsDouble) {
+          expect(() => Quote.fromJson(json), throwsFormatException,
+              reason: field);
+        } else {
+          final q = Quote.fromJson(json);
+          expect(
+            [q.sourceAmount, q.targetAmount, q.fee, q.totalCost!]
+                .map((amount) => '${amount.minorUnits}'),
+            contains(big),
+            reason: field,
+          );
+        }
+      }
     });
 
     // Suppress unused-import warning when running this file in isolation.

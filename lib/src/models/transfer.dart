@@ -50,10 +50,8 @@ enum TransferStatus {
 
 /// A money movement instructed via Puente Railway.
 ///
-/// Mirrors the response shape Puente will emit on `POST /v1/transfers`
-/// and `GET /v1/transfers/:id` (see Puente issue #9, #10). Today only
-/// the [MockTransport] returns this shape — the live `puente-api` does
-/// not yet serve `/v1/transfers`.
+/// Mirrors the response shape of `POST /v1/transfers`,
+/// `POST /v1/balance-moves` and `GET /v1/transfers/:id`.
 class Transfer extends Equatable {
   /// Server-side identifier (`tx_…`).
   final String id;
@@ -95,7 +93,7 @@ class Transfer extends Equatable {
   final String? quoteId;
 
   /// Backend transfer classification (`"p2p_same_region"`,
-  /// `"cross_border"`, …), when the server sent it.
+  /// `"cross_border"`, `"balance_move"`, …), when the server sent it.
   final String? transferType;
 
   /// Build a [Transfer]. All money-bearing fields are [Money] (no doubles).
